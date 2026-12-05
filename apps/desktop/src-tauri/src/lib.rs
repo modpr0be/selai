@@ -19,6 +19,7 @@ mod resource_limits;
 pub mod service;
 pub mod sftp_service;
 pub mod ssh_auth;
+pub mod teleport;
 pub mod terminal_flow;
 #[cfg(test)]
 mod terminal_tests;
@@ -52,7 +53,13 @@ pub fn run() {
         .manage(updates::UpdateService::default())
         .setup(|app| {
             selai_platform::start();
-            let vault = match app.path().app_data_dir() {
+            let data_dir = app.path().app_data_dir();
+            let teleport_dir = match &data_dir {
+                Ok(dir) => dir.clone(),
+                Err(_) => std::env::temp_dir().join("selai"),
+            };
+            app.manage(teleport::TeleportService::new(teleport_dir));
+            let vault = match data_dir {
                 Ok(dir) => vault_service::VaultManager::new(dir),
                 Err(err) => Err(CommandError::new(ErrorCode::StorageIo, err.to_string())),
             };
@@ -82,11 +89,17 @@ pub fn run() {
                 });
             }
             app.manage(AppState { vault });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(teleport::background_loop(handle));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             updates::update_check,
             updates::update_open,
+            teleport::teleport_status,
+            teleport::teleport_settings_set,
+            teleport::teleport_check_update,
+            teleport::teleport_install,
             network_commands::proxy_list,
             network_commands::forward_watch,
             network_commands::transfer_watch,

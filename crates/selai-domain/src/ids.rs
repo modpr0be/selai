@@ -80,7 +80,8 @@ macro_rules! typed_id {
 
 typed_id!(
     /// Immutable identity of a saved SSH host. Labels may change; this never does.
-    HostId, "host"
+    HostId,
+    "host"
 );
 typed_id!(HostGroupId, "host group");
 typed_id!(ProviderId, "provider");

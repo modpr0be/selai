@@ -13,6 +13,55 @@ export interface AppPaths {
   executablePath: string;
 }
 
+export type TeleportUpdateMode = 'auto' | 'manual';
+
+export interface TeleportBinary {
+  path: string;
+  source: 'custom' | 'managed' | 'path';
+  version: string | null;
+}
+
+export interface TeleportStatus {
+  enabled: boolean;
+  updateMode: TeleportUpdateMode;
+  customPath: string | null;
+  managedPath: string;
+  platform: string;
+  supported: boolean;
+  supportMessage: string | null;
+  binary: TeleportBinary | null;
+  recommendedVersion: string | null;
+  latestPublishedAt: string | null;
+  updateAvailable: boolean;
+  autoUpdateReady: boolean;
+  lastCheckAtMs: number | null;
+  /** One sentence for the card. Raw output stays in `lastDetails`. */
+  lastError: string | null;
+  lastDetails: string | null;
+}
+
+export interface TeleportSettingsInput {
+  enabled?: boolean;
+  updateMode?: TeleportUpdateMode;
+  customPath?: string;
+}
+
+export function teleportStatus(): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_status');
+}
+
+export function teleportSettingsSet(input: TeleportSettingsInput): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_settings_set', { input });
+}
+
+export function teleportCheckUpdate(): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_check_update');
+}
+
+export function teleportInstall(version?: string | null): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_install', { version: version ?? null });
+}
+
 export interface ReleaseUpdate {
   version: string;
   notes: string;

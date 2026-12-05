@@ -3043,6 +3043,33 @@ option {
   user-select: text;
 }
 
+.teleport-status {
+  margin: 0.75rem 0 0;
+}
+
+.teleport-actions {
+  margin-top: 0.75rem;
+}
+
+.teleport-advanced {
+  margin-top: 0.75rem;
+}
+
+.teleport-output {
+  margin: 0.6rem 0 0;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow: auto;
+}
+
 .task-request {
   padding: 0.8rem 0.95rem;
   margin-bottom: 1rem;

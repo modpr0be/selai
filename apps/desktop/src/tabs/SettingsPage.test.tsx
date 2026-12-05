@@ -1,7 +1,17 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as ipc from '../ipc';
 import { SettingsPage } from './SettingsPage';
+
+beforeEach(() => {
+  vi.spyOn(ipc, 'preferencesGet').mockResolvedValue(preferences);
+  vi.spyOn(ipc, 'appPaths').mockResolvedValue({
+    vaultDirectory: '/home/test/.local/share/selai',
+    installDirectory: '/opt/selai',
+    executablePath: '/opt/selai/selai',
+  });
+  vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportOff);
+});
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -11,6 +21,40 @@ const preferences: ipc.AiPreferences = {
   pinnedHostId: null,
   taskMaxSteps: 30,
   taskMaxMinutes: 30,
+};
+
+const teleportOff: ipc.TeleportStatus = {
+  enabled: false,
+  updateMode: 'manual',
+  customPath: null,
+  managedPath: '/home/test/.local/share/selai/teleport/tsh',
+  platform: 'linux/amd64',
+  supported: true,
+  supportMessage: null,
+  binary: null,
+  recommendedVersion: null,
+  latestPublishedAt: null,
+  updateAvailable: false,
+  autoUpdateReady: false,
+  lastCheckAtMs: null,
+  lastError: null,
+  lastDetails: null,
+};
+
+const teleportMissing: ipc.TeleportStatus = {
+  ...teleportOff,
+  enabled: true,
+  recommendedVersion: '17.1.0',
+  latestPublishedAt: '2026-11-01T00:00:00Z',
+};
+
+const teleportInstalled: ipc.TeleportStatus = {
+  ...teleportMissing,
+  binary: {
+    path: '/home/test/.local/share/selai/teleport/tsh',
+    source: 'managed',
+    version: '17.1.0',
+  },
 };
 
 describe('SettingsPage', () => {
@@ -38,5 +82,127 @@ describe('SettingsPage', () => {
     render(<SettingsPage />);
     fireEvent.click(screen.getByRole('button', { name: 'Open vault security' }));
     expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: 'selai:security' }));
+  });
+
+  it('leaves Teleport off by default and checks no version while disabled', async () => {
+    const check = vi.spyOn(ipc, 'teleportCheckUpdate');
+    render(<SettingsPage />);
+
+    const toggle = await screen.findByLabelText('Enable SSH via Teleport');
+    expect(toggle).not.toBeChecked();
+    expect(screen.queryByRole('button', { name: 'Install Teleport' })).not.toBeInTheDocument();
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it('saves the toggle and starts a background check when enabled', async () => {
+    const save = vi.spyOn(ipc, 'teleportSettingsSet').mockResolvedValue({
+      ...teleportOff,
+      enabled: true,
+      recommendedVersion: '17.1.0',
+    });
+    const check = vi.spyOn(ipc, 'teleportCheckUpdate').mockResolvedValue(teleportMissing);
+    render(<SettingsPage />);
+
+    fireEvent.click(await screen.findByLabelText('Enable SSH via Teleport'));
+
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ enabled: true }));
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('tsh is not installed. Install Teleport 17.1.0 for linux/amd64.')).toBeVisible();
+  });
+
+  it('shows the check error when enabling Teleport starts a failing check', async () => {
+    vi.spyOn(ipc, 'teleportSettingsSet').mockResolvedValue({
+      ...teleportOff,
+      enabled: true,
+    });
+    vi.spyOn(ipc, 'teleportCheckUpdate').mockRejectedValue({
+      code: 'INTERNAL',
+      message: 'Could not reach the Teleport download server.',
+    });
+    render(<SettingsPage />);
+
+    fireEvent.click(await screen.findByLabelText('Enable SSH via Teleport'));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'INTERNAL: Could not reach the Teleport download server.',
+    );
+  });
+
+  it('installs the recommended tsh when the binary is missing', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportMissing);
+    const install = vi.spyOn(ipc, 'teleportInstall').mockResolvedValue(teleportInstalled);
+    render(<SettingsPage />);
+
+    expect(await screen.findByText('tsh is not installed. Install Teleport 17.1.0 for linux/amd64.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Install Teleport' }));
+
+    await waitFor(() => expect(install).toHaveBeenCalledWith('17.1.0'));
+    expect(await screen.findByText('Using tsh 17.1.0 from the managed copy.')).toBeVisible();
+  });
+
+  it('shows a one-sentence update error and keeps raw output behind a details control', async () => {
+    const updateAvailable: ipc.TeleportStatus = {
+      ...teleportInstalled,
+      recommendedVersion: '17.2.0',
+      updateAvailable: true,
+      autoUpdateReady: true,
+    };
+    const failed: ipc.TeleportStatus = {
+      ...updateAvailable,
+      lastError: 'The Teleport checksum did not match; the installed binary was not changed.',
+      lastDetails: 'GET https://cdn.teleport.dev/teleport-v17.2.0-linux-amd64-bin.tar.gz\nSHA256 mismatch\n',
+    };
+    vi.spyOn(ipc, 'teleportStatus')
+      .mockResolvedValueOnce(updateAvailable)
+      .mockResolvedValueOnce(failed);
+    vi.spyOn(ipc, 'teleportInstall').mockRejectedValue({
+      code: 'TELEPORT_INSTALL_FAILED',
+      message: 'The Teleport checksum did not match; the installed binary was not changed.',
+    });
+    render(<SettingsPage />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Update Teleport' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'TELEPORT_INSTALL_FAILED: The Teleport checksum did not match; the installed binary was not changed.',
+    );
+    const details = document.querySelector('details');
+    expect(details).not.toBeNull();
+    expect(details?.open).toBe(false);
+    expect(details).toHaveTextContent('Technical details');
+    expect(details).toHaveTextContent('SHA256 mismatch');
+  });
+
+  it('saves the update mode and a custom absolute tsh path', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    const save = vi.spyOn(ipc, 'teleportSettingsSet').mockResolvedValue({
+      ...teleportInstalled,
+      updateMode: 'auto',
+      customPath: '/opt/teleport/tsh',
+    });
+    render(<SettingsPage />);
+
+    fireEvent.change(await screen.findByLabelText('Update mode'), { target: { value: 'auto' } });
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ updateMode: 'auto' }));
+
+    fireEvent.change(screen.getByLabelText('Custom tsh path'), { target: { value: '/opt/teleport/tsh' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save path' }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ customPath: '/opt/teleport/tsh' }));
+  });
+
+  it('explains an unsupported platform instead of offering an install', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue({
+      ...teleportOff,
+      enabled: true,
+      supported: false,
+      platform: 'windows/arm64',
+      supportMessage: 'Teleport does not publish a Windows ARM64 client; install tsh manually and set its path.',
+    });
+    render(<SettingsPage />);
+
+    expect(await screen.findByText(
+      'Teleport does not publish a Windows ARM64 client; install tsh manually and set its path.',
+    )).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Install Teleport' })).toBeDisabled();
   });
 });
