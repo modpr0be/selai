@@ -6,9 +6,16 @@ import {
   preferencesSet,
   teleportCheckUpdate,
   teleportInstall,
+  teleportSessionAnswer,
+  teleportSessionLogin,
+  teleportSessionLogout,
+  teleportSessionOpenUrl,
+  teleportSessionStatus,
   teleportSettingsSet,
   teleportStatus,
   type AppPaths,
+  type TeleportPromptKind,
+  type TeleportSessionStatus,
   type TeleportSettingsInput,
   type TeleportStatus,
   type TeleportUpdateMode,
@@ -31,6 +38,22 @@ function teleportSummary(status: TeleportStatus): string {
   return `tsh is not installed. Install Teleport${version} for ${status.platform}.`;
 }
 
+function sessionPromptLabel(kind: TeleportPromptKind): string {
+  switch (kind) {
+    case 'password':
+      return 'Password';
+    case 'otp':
+      return 'Verification code';
+    case 'mfa':
+      return 'Authentication response';
+  }
+}
+
+function formatLocalDateTime(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
 export function SettingsPage() {
   const [maxSteps, setMaxSteps] = useState(30);
   const [maxMinutes, setMaxMinutes] = useState(30);
@@ -42,6 +65,14 @@ export function SettingsPage() {
   const [teleportPath, setTeleportPath] = useState('');
   const [teleportBusy, setTeleportBusy] = useState(false);
   const [teleportError, setTeleportError] = useState<string | null>(null);
+  const [teleportProxy, setTeleportProxy] = useState('');
+  const [teleportUser, setTeleportUser] = useState('');
+  const [teleportConnector, setTeleportConnector] = useState('');
+  const [teleportSession, setTeleportSession] = useState<TeleportSessionStatus | null>(null);
+  const [teleportAnswer, setTeleportAnswer] = useState('');
+  const [teleportSessionBusy, setTeleportSessionBusy] = useState(false);
+  const [teleportSessionError, setTeleportSessionError] = useState<string | null>(null);
+  const teleportReady = Boolean(teleport?.enabled && teleport.binary);
 
   useEffect(() => {
     let active = true;
@@ -69,6 +100,34 @@ export function SettingsPage() {
     }).catch((err: unknown) => active && setTeleportError(describeError(err)));
     return () => { active = false; };
   }, []);
+
+  useEffect(() => {
+    if (!teleportReady) {
+      setTeleportSession(null);
+      return;
+    }
+    let active = true;
+    teleportSessionStatus().then((value) => {
+      if (active) setTeleportSession(value);
+    }).catch((err: unknown) => active && setTeleportSessionError(describeError(err)));
+    return () => { active = false; };
+  }, [teleportReady]);
+
+  useEffect(() => {
+    if (!teleportSessionBusy) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      teleportSessionStatus().then((value) => {
+        if (active) setTeleportSession(value);
+      }).catch(() => {
+        // The login command reports the final error; keep polling quietly.
+      });
+    }, 1000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [teleportSessionBusy]);
 
   async function saveLimits() {
     setBusy(true);
@@ -140,6 +199,56 @@ export function SettingsPage() {
       await refreshTeleport();
     } finally {
       setTeleportBusy(false);
+    }
+  }
+
+  async function startTeleportLogin() {
+    setTeleportSessionBusy(true);
+    setTeleportSessionError(null);
+    try {
+      setTeleportSession(await teleportSessionLogin({
+        proxy: teleportProxy.trim(),
+        user: teleportUser.trim(),
+        authConnector: teleportConnector.trim() || null,
+      }));
+    } catch (err) {
+      setTeleportSessionError(describeError(err));
+    } finally {
+      setTeleportSessionBusy(false);
+    }
+  }
+
+  async function answerTeleportPrompt() {
+    const prompt = teleportSession?.prompt;
+    if (!prompt) return;
+    const value = teleportAnswer;
+    setTeleportAnswer('');
+    setTeleportSessionError(null);
+    try {
+      setTeleportSession(await teleportSessionAnswer(prompt.id, value));
+    } catch (err) {
+      setTeleportSessionError(describeError(err));
+    }
+  }
+
+  async function openTeleportSignIn() {
+    setTeleportSessionError(null);
+    try {
+      await teleportSessionOpenUrl();
+    } catch (err) {
+      setTeleportSessionError(describeError(err));
+    }
+  }
+
+  async function logoutTeleport() {
+    setTeleportSessionBusy(true);
+    setTeleportSessionError(null);
+    try {
+      setTeleportSession(await teleportSessionLogout());
+    } catch (err) {
+      setTeleportSessionError(describeError(err));
+    } finally {
+      setTeleportSessionBusy(false);
     }
   }
 
@@ -217,6 +326,110 @@ export function SettingsPage() {
                 </button>
               )}
             </div>
+            {teleport.binary && (
+              <div className="teleport-session">
+                <h3>Teleport session</h3>
+                {teleportSession?.active && (
+                  <>
+                    <p className="muted teleport-status">
+                      Signed in as <strong>{teleportSession.active.username}</strong> on{' '}
+                      <strong>{teleportSession.active.cluster}</strong>.{' '}
+                      {`Roles: ${teleportSession.active.roles.length > 0 ? teleportSession.active.roles.join(', ') : 'none'}.`}
+                    </p>
+                    <p className="muted teleport-status">
+                      {teleportSession.active.expired
+                        ? `The Teleport session expired at ${formatLocalDateTime(teleportSession.active.validUntil)}. Sign in again.`
+                        : `Expires ${formatLocalDateTime(teleportSession.active.validUntil)} (local time).`}
+                    </p>
+                    <div className="form-row teleport-actions">
+                      <button type="button" className="btn" disabled={teleportSessionBusy} onClick={() => void logoutTeleport()}>
+                        Log out
+                      </button>
+                    </div>
+                  </>
+                )}
+                {(!teleportSession?.active || teleportSession.active.expired) && (
+                  <div className="form-row teleport-actions">
+                    <label className="field">
+                      Teleport proxy
+                      <input
+                        value={teleportProxy}
+                        disabled={teleportSessionBusy}
+                        placeholder="teleport.example.com:443"
+                        onChange={(event) => setTeleportProxy(event.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      Teleport username
+                      <input
+                        value={teleportUser}
+                        disabled={teleportSessionBusy}
+                        autoComplete="username"
+                        onChange={(event) => setTeleportUser(event.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      Auth connector (optional)
+                      <input
+                        value={teleportConnector}
+                        disabled={teleportSessionBusy}
+                        onChange={(event) => setTeleportConnector(event.target.value)}
+                      />
+                    </label>
+                    <button type="button" className="btn btn-primary" disabled={teleportSessionBusy} onClick={() => void startTeleportLogin()}>
+                      {teleportSessionBusy ? 'Signing in…' : 'Sign in'}
+                    </button>
+                  </div>
+                )}
+                {teleportSession?.verificationUrl && !teleportSession.active && (
+                  <div className="form-row teleport-actions">
+                    <button type="button" className="btn" onClick={() => void openTeleportSignIn()}>
+                      Open sign-in page
+                    </button>
+                    <span className="muted">Finish signing in in your browser, then return to Selai.</span>
+                  </div>
+                )}
+                {teleportSession?.prompt && (
+                  <>
+                    <p className="muted teleport-status">{teleportSession.prompt.text}</p>
+                    <form
+                      className="form-row teleport-actions"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void answerTeleportPrompt();
+                      }}
+                    >
+                      <label className="field">
+                        {sessionPromptLabel(teleportSession.prompt.kind)}
+                        <input
+                          type={teleportSession.prompt.kind === 'password' ? 'password' : 'text'}
+                          value={teleportAnswer}
+                          autoComplete="off"
+                          spellCheck={false}
+                          onChange={(event) => setTeleportAnswer(event.target.value)}
+                        />
+                      </label>
+                      <button type="submit" className="btn btn-primary">
+                        Submit answer
+                      </button>
+                    </form>
+                  </>
+                )}
+                {teleportSessionBusy && !teleportSession?.prompt && !teleportSession?.verificationUrl && (
+                  <p className="muted teleport-status">Starting the Teleport sign-in…</p>
+                )}
+                {teleportSessionError && <p className="banner" role="alert" data-tone="danger">{teleportSessionError}</p>}
+                {!teleportSessionError && teleportSession?.error && (
+                  <p className="banner" role="alert" data-tone="danger">{teleportSession.error}</p>
+                )}
+                {teleportSession?.details && (
+                  <details className="advanced teleport-advanced">
+                    <summary>Session details</summary>
+                    <pre className="teleport-output">{teleportSession.details}</pre>
+                  </details>
+                )}
+              </div>
+            )}
           </>
         )}
         {teleportError && <p className="banner" role="alert" data-tone="danger">{teleportError}</p>}

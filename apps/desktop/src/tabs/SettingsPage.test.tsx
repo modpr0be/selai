@@ -11,6 +11,7 @@ beforeEach(() => {
     executablePath: '/opt/selai/selai',
   });
   vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportOff);
+  vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue(sessionIdle);
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -57,6 +58,29 @@ const teleportInstalled: ipc.TeleportStatus = {
   },
 };
 
+const sessionIdle: ipc.TeleportSessionStatus = {
+  enabled: true,
+  state: 'idle',
+  verificationUrl: null,
+  prompt: null,
+  active: null,
+  error: null,
+  details: null,
+};
+
+const sessionActive: ipc.TeleportSessionStatus = {
+  ...sessionIdle,
+  state: 'active',
+  active: {
+    username: 'alice',
+    cluster: 'teleport.example.com',
+    roles: ['access', 'editor'],
+    logins: ['alice'],
+    validUntil: '2999-01-01T00:00:00Z',
+    expired: false,
+  },
+};
+
 describe('SettingsPage', () => {
   it('loads and saves the AI task budget', async () => {
     vi.spyOn(ipc, 'preferencesGet').mockResolvedValue(preferences);
@@ -92,6 +116,7 @@ describe('SettingsPage', () => {
     expect(toggle).not.toBeChecked();
     expect(screen.queryByRole('button', { name: 'Install Teleport' })).not.toBeInTheDocument();
     expect(check).not.toHaveBeenCalled();
+    expect(ipc.teleportSessionStatus).not.toHaveBeenCalled();
   });
 
   it('saves the toggle and starts a background check when enabled', async () => {
@@ -204,5 +229,97 @@ describe('SettingsPage', () => {
       'Teleport does not publish a Windows ARM64 client; install tsh manually and set its path.',
     )).toBeVisible();
     expect(screen.getByRole('button', { name: 'Install Teleport' })).toBeDisabled();
+  });
+
+  it('signs in with the proxy and username and opens the verification link', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    const waiting: ipc.TeleportSessionStatus = {
+      ...sessionIdle,
+      state: 'waiting',
+      verificationUrl: 'https://teleport.example.com:3080/web/launch/abc123',
+    };
+    const login = vi.spyOn(ipc, 'teleportSessionLogin').mockResolvedValue(waiting);
+    const open = vi.spyOn(ipc, 'teleportSessionOpenUrl').mockResolvedValue();
+    render(<SettingsPage />);
+
+    fireEvent.change(await screen.findByLabelText('Teleport proxy'), {
+      target: { value: 'teleport.example.com:443' },
+    });
+    fireEvent.change(screen.getByLabelText('Teleport username'), { target: { value: 'alice' } });
+    fireEvent.change(screen.getByLabelText('Auth connector (optional)'), { target: { value: 'github' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => expect(login).toHaveBeenCalledWith({
+      proxy: 'teleport.example.com:443',
+      user: 'alice',
+      authConnector: 'github',
+    }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open sign-in page' }));
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+  });
+
+  it('submits one prompt answer and does not render it again', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue({
+      ...sessionIdle,
+      state: 'prompt',
+      prompt: { id: 'prompt-1', kind: 'otp', text: 'Enter your OTP token:' },
+    });
+    const answer = vi.spyOn(ipc, 'teleportSessionAnswer').mockResolvedValue({
+      ...sessionIdle,
+      state: 'waiting',
+    });
+    render(<SettingsPage />);
+
+    fireEvent.change(await screen.findByLabelText('Verification code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }));
+
+    await waitFor(() => expect(answer).toHaveBeenCalledWith('prompt-1', '123456'));
+    expect(screen.queryByText('123456')).not.toBeInTheDocument();
+  });
+
+  it('shows the session summary, roles, and expiry in local time', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue(sessionActive);
+    render(<SettingsPage />);
+
+    const summary = await screen.findByText(/Signed in as/);
+    expect(summary).toHaveTextContent('alice');
+    expect(summary).toHaveTextContent('teleport.example.com');
+    expect(summary).toHaveTextContent('Roles: access, editor.');
+    const expiry = new Date(sessionActive.active!.validUntil).toLocaleString();
+    expect(screen.getByText(`Expires ${expiry} (local time).`)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Log out' })).toBeEnabled();
+  });
+
+  it('shows an expired session and offers a new sign-in', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue({
+      ...sessionActive,
+      state: 'expired',
+      active: {
+        ...sessionActive.active!,
+        validUntil: '2000-01-01T00:00:00Z',
+        expired: true,
+      },
+    });
+    render(<SettingsPage />);
+
+    const expiry = new Date('2000-01-01T00:00:00Z').toLocaleString();
+    expect(await screen.findByText(`The Teleport session expired at ${expiry}. Sign in again.`)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled();
+  });
+
+  it('logs out and returns the card to the sign-in form', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue(sessionActive);
+    const logout = vi.spyOn(ipc, 'teleportSessionLogout').mockResolvedValue(sessionIdle);
+    render(<SettingsPage />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Log out' }));
+
+    await waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeEnabled();
+    expect(screen.queryByText(/Signed in as/)).not.toBeInTheDocument();
   });
 });

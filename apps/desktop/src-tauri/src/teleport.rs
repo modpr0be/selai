@@ -104,7 +104,7 @@ impl UpdateMode {
 }
 
 #[derive(Clone, Debug)]
-struct TeleportSettings {
+pub(crate) struct TeleportSettings {
     enabled: bool,
     update_mode: UpdateMode,
     custom_path: Option<String>,
@@ -258,9 +258,17 @@ fn probe_version(path: &Path) -> Option<String> {
 // ---- discovery --------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct FoundBinary {
-    path: PathBuf,
-    source: &'static str,
+pub(crate) struct FoundBinary {
+    pub(crate) path: PathBuf,
+    pub(crate) source: &'static str,
+}
+
+/// The session module needs the same discovery order but does not need the
+/// internal settings type.
+pub(crate) enum TshResolution {
+    Disabled,
+    Missing,
+    Found(PathBuf),
 }
 
 fn parse_version_token(raw: &str) -> Option<Version> {
@@ -295,7 +303,7 @@ fn find_on_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn discover_binary(
+pub(crate) fn discover_binary(
     settings: &TeleportSettings,
     data_dir: &Path,
     path_env: Option<&OsStr>,
@@ -403,7 +411,7 @@ fn parse_github_time(value: &str) -> Option<i64> {
     Some((days * 86_400 + hour * 3_600 + minute * 60 + second.min(59)) * 1_000)
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
@@ -807,6 +815,22 @@ impl TeleportService {
 
     fn teleport_dir(&self) -> PathBuf {
         self.data_dir.join("teleport")
+    }
+
+    /// Login, status, and logout resolve tsh exactly like the install card:
+    /// custom path, managed copy, then PATH. A disabled toggle never starts a
+    /// process.
+    pub(crate) fn resolve_tsh(&self, services: &Services) -> Result<TshResolution, CommandError> {
+        let settings = load_settings(services)?;
+        if !settings.enabled {
+            return Ok(TshResolution::Disabled);
+        }
+        let path_env = std::env::var_os("PATH");
+        Ok(
+            discover_binary(&settings, &self.data_dir, path_env.as_deref())
+                .map(|found| TshResolution::Found(found.path))
+                .unwrap_or(TshResolution::Missing),
+        )
     }
 
     fn require_platform(&self) -> Result<Platform, CommandError> {

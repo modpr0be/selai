@@ -81,6 +81,9 @@ struct Inner {
     flush_complete: bool,
 }
 type StatusSink = Arc<dyn Fn(VaultStatus) + Send + Sync>;
+/// Called with the services of a freshly opened vault. It runs while the vault
+/// mutex is held, so it must not take that mutex or await.
+type UnlockSink = Arc<dyn Fn(Arc<Services>) + Send + Sync>;
 
 pub struct VaultManager {
     _process_lock: std::fs::File,
@@ -88,6 +91,7 @@ pub struct VaultManager {
     inner: Mutex<Inner>,
     leases: AtomicUsize,
     status_sink: Mutex<Option<StatusSink>>,
+    unlock_sink: Mutex<Option<UnlockSink>>,
     last_status: Mutex<Option<VaultStatus>>,
     last_published: std::sync::atomic::AtomicU64,
     terminals: TerminalRegistry,
@@ -172,6 +176,7 @@ impl VaultManager {
             dir,
             leases: AtomicUsize::new(0),
             status_sink: Mutex::new(None),
+            unlock_sink: Mutex::new(None),
             last_status: Mutex::new(None),
             last_published: std::sync::atomic::AtomicU64::new(0),
             terminals: TerminalRegistry::default(),
@@ -226,6 +231,13 @@ impl VaultManager {
         *self.status_sink.lock().map_err(error)? = Some(sink);
         self.last_published.store(0, Ordering::SeqCst);
         self.status()
+    }
+    /// Registers work that starts whenever the vault opens, before the unlock
+    /// call returns. The sink receives the new services directly; it runs on
+    /// the unlock thread and must not take the vault mutex.
+    pub fn watch_unlock(&self, sink: UnlockSink) -> Result<(), CommandError> {
+        *self.unlock_sink.lock().map_err(error)? = Some(sink);
+        Ok(())
     }
     pub(crate) fn publish_status(&self) {
         let Ok(status) = self.status() else {
@@ -350,6 +362,11 @@ impl VaultManager {
         i.activity = Instant::now();
         i.timeout_minutes = timeout;
         i.failures = 0;
+        if let Some(sink) = self.unlock_sink.lock().ok().and_then(|sink| sink.clone()) {
+            if let Some(services) = i.services.clone() {
+                sink(services);
+            }
+        }
         Ok(())
     }
     pub fn initialize(

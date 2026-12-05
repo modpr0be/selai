@@ -3051,6 +3051,18 @@ option {
   margin-top: 0.75rem;
 }
 
+.teleport-session {
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+.teleport-session h3 {
+  margin: 0 0 0.45rem;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .teleport-advanced {
   margin-top: 0.75rem;
 }

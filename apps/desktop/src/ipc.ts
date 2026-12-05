@@ -62,6 +62,72 @@ export function teleportInstall(version?: string | null): Promise<TeleportStatus
   return invoke<TeleportStatus>('teleport_install', { version: version ?? null });
 }
 
+export type TeleportSessionState =
+  | 'idle'
+  | 'starting'
+  | 'waiting'
+  | 'prompt'
+  | 'active'
+  | 'expired'
+  | 'error';
+
+export type TeleportPromptKind = 'password' | 'otp' | 'mfa';
+
+/** One pending tsh prompt. The answer is write-only and never echoed back. */
+export interface TeleportSessionPrompt {
+  id: string;
+  kind: TeleportPromptKind;
+  text: string;
+}
+
+export interface TeleportActiveSession {
+  username: string;
+  cluster: string;
+  roles: string[];
+  logins: string[];
+  /** RFC 3339 timestamp from `tsh status`. Format it in local time. */
+  validUntil: string;
+  expired: boolean;
+}
+
+export interface TeleportSessionStatus {
+  enabled: boolean;
+  state: TeleportSessionState;
+  /** Shown as an "Open sign-in page" action. Never auto-opened. */
+  verificationUrl: string | null;
+  prompt: TeleportSessionPrompt | null;
+  active: TeleportActiveSession | null;
+  /** One sentence for the card. Raw output stays in `details`. */
+  error: string | null;
+  details: string | null;
+}
+
+export interface TeleportLoginInput {
+  proxy: string;
+  user: string;
+  authConnector?: string | null;
+}
+
+export function teleportSessionStatus(): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_status');
+}
+
+export function teleportSessionLogin(input: TeleportLoginInput): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_login', { input });
+}
+
+export function teleportSessionAnswer(id: string, answer: string): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_answer', { id, answer });
+}
+
+export function teleportSessionLogout(): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_logout');
+}
+
+export function teleportSessionOpenUrl(): Promise<void> {
+  return invoke<void>('teleport_session_open_url');
+}
+
 export interface ReleaseUpdate {
   version: string;
   notes: string;
