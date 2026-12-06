@@ -86,7 +86,6 @@ pub struct TeleportSessionView {
     prompt: Option<TeleportPromptView>,
     active: Option<TeleportActiveView>,
     error: Option<String>,
-    details: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -700,6 +699,18 @@ impl TeleportSessionService {
         cap_chars(&mut inner.details, MAX_DETAILS_CHARS);
     }
 
+    /// Raw output stays on the backend. The explicit details command asks for
+    /// it and receives a redacted copy, never the normal session view.
+    fn redacted_details(&self) -> Option<String> {
+        let inner = self.lock_inner();
+        if inner.details.trim().is_empty() {
+            return None;
+        }
+        let mut redacted = redact_details(&inner.details);
+        cap_chars(&mut redacted, MAX_DETAILS_CHARS);
+        Some(redacted)
+    }
+
     fn snapshot(&self) -> TeleportSessionView {
         let inner = self.lock_inner();
         let prompt = inner.prompt.as_ref().map(|pending| TeleportPromptView {
@@ -714,11 +725,6 @@ impl TeleportSessionService {
             prompt,
             active: inner.active.clone(),
             error: inner.error.clone(),
-            details: if inner.details.trim().is_empty() {
-                None
-            } else {
-                Some(inner.details.clone())
-            },
         }
     }
 
@@ -966,6 +972,255 @@ fn sanitize_text(text: &str) -> String {
         .to_owned()
 }
 
+/// Raw output is redacted before it leaves the backend for the details view.
+/// The surrounding text stays so a failure is still diagnosable.
+fn redact_details(text: &str) -> String {
+    let sanitized = sanitize_output(text);
+    let mut redacted = String::with_capacity(sanitized.len());
+    for line in sanitized.split_inclusive('\n') {
+        redacted.push_str(&redact_line(line));
+    }
+    redacted
+}
+
+fn redact_line(line: &str) -> String {
+    let line = redact_urls(line);
+    let line = redact_bearer_tokens(&line);
+    let line = redact_labeled_values(&line);
+    redact_free_tokens(&line)
+}
+
+fn redact_urls(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let next = [
+            lower[cursor..]
+                .find("https://")
+                .map(|at| (cursor + at, "https://".len())),
+            lower[cursor..]
+                .find("http://")
+                .map(|at| (cursor + at, "http://".len())),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(start, _)| *start);
+        let Some((start, scheme_len)) = next else {
+            output.push_str(&text[cursor..]);
+            break;
+        };
+        output.push_str(&text[cursor..start]);
+        let tail = &text[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        if end > scheme_len {
+            output.push_str("[redacted-url]");
+            cursor = start + end;
+        } else {
+            output.push_str(&text[start..start + end]);
+            cursor = start + end;
+        }
+    }
+    output
+}
+
+fn redact_bearer_tokens(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut output = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while let Some(offset) = lower[cursor..].find("bearer") {
+        let start = cursor + offset;
+        let end = start + "bearer".len();
+        output.push_str(&line[cursor..end]);
+        if !word_boundary(&lower, start, end) {
+            cursor = end;
+            continue;
+        }
+        let position = skip_spaces(line.as_bytes(), end);
+        let value_end = line[position..]
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+            .map(|offset| position + offset)
+            .unwrap_or(line.len());
+        if value_end > position {
+            output.push_str(&line[end..position]);
+            output.push_str("[redacted]");
+            cursor = value_end;
+        } else {
+            output.push_str(&line[end..position]);
+            cursor = position;
+        }
+    }
+    output.push_str(&line[cursor..]);
+    output
+}
+
+const SECRET_LABELS: &[&str] = &[
+    "one-time code",
+    "one time code",
+    "one_time_code",
+    "verification code",
+    "verification_code",
+    "access token",
+    "access_token",
+    "refresh token",
+    "refresh_token",
+    "session token",
+    "session_token",
+    "private key",
+    "private_key",
+    "api key",
+    "api_key",
+    "passphrase",
+    "password",
+    "passwd",
+    "authorization",
+    "secret",
+    "token",
+    "otp",
+    "cookie",
+];
+
+fn redact_labeled_values(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut output = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while cursor < line.len() {
+        let Some((start, end)) = first_labeled_value(&lower, cursor) else {
+            output.push_str(&line[cursor..]);
+            break;
+        };
+        output.push_str(&line[cursor..start]);
+        output.push_str("[redacted]");
+        cursor = end;
+    }
+    output
+}
+
+fn first_labeled_value(lower: &str, from: usize) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for label in SECRET_LABELS {
+        let mut search = from;
+        while let Some(offset) = lower[search..].find(label) {
+            let start = search + offset;
+            let end = start + label.len();
+            if word_boundary(lower, start, end) {
+                if let Some((value_start, value_end)) = value_after_separator(lower, end) {
+                    if best.is_none_or(|(best_start, _)| value_start < best_start) {
+                        best = Some((value_start, value_end));
+                    }
+                    break;
+                }
+            }
+            search = end;
+        }
+    }
+    best
+}
+
+fn word_boundary(text: &str, start: usize, end: usize) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    !text[..start].chars().next_back().is_some_and(is_word)
+        && !text[end..].chars().next().is_some_and(is_word)
+}
+
+fn value_after_separator(line: &str, label_end: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut position = skip_spaces(bytes, label_end);
+    // JSON puts the key in quotes: `"password": "..."`.
+    if bytes
+        .get(position)
+        .is_some_and(|byte| *byte == b'"' || *byte == b'\'')
+    {
+        position = skip_spaces(bytes, position + 1);
+    }
+    if bytes
+        .get(position)
+        .is_some_and(|byte| *byte == b':' || *byte == b'=')
+    {
+        position += 1;
+    } else {
+        return None;
+    }
+    position = skip_spaces(bytes, position);
+    let quote = match bytes.get(position) {
+        Some(byte) if *byte == b'"' || *byte == b'\'' => Some(*byte),
+        _ => None,
+    };
+    if let Some(quote) = quote {
+        let close = line[position + 1..].find(char::from(quote))?;
+        return Some((position, position + 1 + close + 1));
+    }
+    let end = line[position..]
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+        .map(|offset| position + offset)
+        .unwrap_or(line.len());
+    if end == position {
+        None
+    } else {
+        Some((position, end))
+    }
+}
+
+fn skip_spaces(bytes: &[u8], mut position: usize) -> usize {
+    while bytes
+        .get(position)
+        .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        position += 1;
+    }
+    position
+}
+
+fn redact_free_tokens(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut token_start: Option<usize> = None;
+    for (index, character) in text.char_indices() {
+        let delimiter = character.is_whitespace()
+            || matches!(
+                character,
+                ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+            );
+        if delimiter {
+            if let Some(start) = token_start.take() {
+                output.push_str(&redact_token(&text[start..index]));
+            }
+            output.push(character);
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    if let Some(start) = token_start {
+        output.push_str(&redact_token(&text[start..]));
+    }
+    output
+}
+
+fn redact_token(token: &str) -> String {
+    if is_one_time_code(token) {
+        return "[redacted-code]".into();
+    }
+    if is_secret_like_token(token) {
+        return "[redacted-token]".into();
+    }
+    token.to_owned()
+}
+
+fn is_one_time_code(token: &str) -> bool {
+    (6..=8).contains(&token.len()) && token.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_secret_like_token(token: &str) -> bool {
+    let jwt = token.starts_with("eyJ") && token.contains('.');
+    let allowed = token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'));
+    let mixed =
+        token.chars().any(|c| c.is_ascii_digit()) && token.chars().any(|c| c.is_ascii_alphabetic());
+    jwt || (allowed && token.len() >= 32 && mixed)
+}
+
 fn truncate_chars(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
@@ -1018,6 +1273,25 @@ fn parse_status(bytes: &str) -> Option<TeleportActiveView> {
         valid_until,
         expired: expires_ms <= crate::service::now_ms(),
     })
+}
+
+pub(crate) const SESSION_EXPIRED_MESSAGE: &str =
+    "Your Teleport session expired; sign in again in Settings.";
+
+/// A Teleport route needs a live session. `tsh status` is the source of truth:
+/// no active block, unreadable status, or a past `valid_until` all count as
+/// expired so the route never starts with stale credentials.
+pub(crate) async fn require_active_session(binary: &Path) -> Result<(), CommandError> {
+    let captured = run_capture(
+        binary,
+        &["status", "--format=json", "--client"],
+        STATUS_TIMEOUT,
+    )
+    .await?;
+    match parse_status(&captured.stdout) {
+        Some(active) if !active.expired => Ok(()),
+        _ => Err(invalid(SESSION_EXPIRED_MESSAGE)),
+    }
 }
 
 fn clean_identity(value: &str) -> Option<String> {
@@ -1160,6 +1434,25 @@ pub async fn teleport_session_logout(
         session.prepare(&services, &teleport)?
     };
     Ok(session.logout(&prepared.binary).await)
+}
+
+/// Returns the redacted raw output only when the user opens the details
+/// section. Normal session status never carries this text.
+#[tauri::command]
+pub async fn teleport_session_details(
+    state: State<'_, AppState>,
+    teleport: State<'_, TeleportService>,
+    session: State<'_, TeleportSessionService>,
+) -> Result<Option<String>, CommandError> {
+    {
+        let services = state.services()?;
+        if matches!(teleport.resolve_tsh(&services)?, TshResolution::Disabled) {
+            return Err(invalid(
+                "Enable SSH via Teleport before managing a Teleport session.",
+            ));
+        }
+    }
+    Ok(session.redacted_details())
 }
 
 #[tauri::command]
@@ -1390,7 +1683,99 @@ fi
         assert_eq!(view.state, "idle");
         assert!(view.active.is_none());
         assert!(view.error.is_none());
-        assert!(view.details.is_some());
+        assert!(service.redacted_details().is_some());
+    }
+
+    #[tokio::test]
+    async fn normal_session_view_never_serializes_raw_tsh_output() {
+        let directory = TempDir::new().expect("temp dir");
+        let body = r#"if [ "$1" = "login" ]; then
+  printf 'ZZ_TSH_STDERR_SENTINEL\n' >&2
+  printf 'Enter OTP token: 654321\n' >&2
+  printf 'password: changeme' >&2
+  printf '%s' 'https://alice:changeme@teleport.example.com:3080/web/launch/ZZLOGINURL' >&2
+  exit 1
+fi
+exit 1"#;
+        let binary = write_script(directory.path(), body);
+        let service = TeleportSessionService::default();
+        let prepared = Prepared {
+            binary,
+            drain: CancellationToken::new(),
+        };
+
+        let view = service.login(&prepared, params()).await;
+        let serialized = serde_json::to_string(&view).expect("view json");
+
+        assert_eq!(view.state, "error");
+        assert!(view.verification_url.is_none());
+        for secret in [
+            "ZZ_TSH_STDERR_SENTINEL",
+            "654321",
+            "hunter2",
+            "ZZLOGINURL",
+            "teleport.example.com",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "the normal session view leaked {secret:?}"
+            );
+        }
+
+        let details = service.redacted_details().expect("backend details");
+        for secret in ["654321", "hunter2", "ZZLOGINURL", "teleport.example.com"] {
+            assert!(
+                !details.contains(secret),
+                "the details view leaked {secret:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn details_redaction_removes_tokens_codes_passwords_and_urls() {
+        let raw = "$ tsh login --browser=none\n\
+            Visit https://teleport.example.com:3080/web/launch/abc?token=secret\n\
+            access_token=eyJhbGci.fake.sig\n\
+            password: changeme\n\
+            Enter your verification code: 654321\n\
+            Authorization: Bearer abcdef123456\n";
+        let redacted = redact_details(raw);
+        for secret in ["https://", "eyJhbGci", "changeme", "654321", "abcdef123456"] {
+            assert!(
+                !redacted.contains(secret),
+                "{secret:?} survived redaction: {redacted}"
+            );
+        }
+        assert!(redacted.contains("$ tsh login"));
+        assert!(redacted.contains("password:"));
+    }
+
+    #[tokio::test]
+    async fn active_session_checks_reject_expired_missing_and_inactive_sessions() {
+        let directory = TempDir::new().expect("temp dir");
+        let expired = status_json("teleport.example.com", "alice", "2000-01-01T00:00:00Z");
+        for output in [r#"{"active":null}"#.to_owned(), "{}".to_owned(), expired] {
+            let binary = write_script(directory.path(), &format!("printf '%s' '{output}'\nexit 0"));
+            let error = require_active_session(&binary)
+                .await
+                .expect_err("the session must be treated as expired");
+            assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
+        }
+
+        let unreadable = write_script(
+            directory.path(),
+            "printf 'credentials have expired\\n' >&2\nexit 1",
+        );
+        let error = require_active_session(&unreadable)
+            .await
+            .expect_err("a failed status check is not an active session");
+        assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
+
+        let active = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
+        let binary = write_script(directory.path(), &format!("printf '%s' '{active}'\nexit 0"));
+        require_active_session(&binary)
+            .await
+            .expect("a future valid_until is active");
     }
 
     #[test]

@@ -7,6 +7,7 @@ import {
   teleportCheckUpdate,
   teleportInstall,
   teleportSessionAnswer,
+  teleportSessionDetails,
   teleportSessionLogin,
   teleportSessionLogout,
   teleportSessionOpenUrl,
@@ -73,6 +74,9 @@ export function SettingsPage() {
   const [teleportSessionBusy, setTeleportSessionBusy] = useState(false);
   const [teleportSessionPolling, setTeleportSessionPolling] = useState(false);
   const [teleportSessionError, setTeleportSessionError] = useState<string | null>(null);
+  const [teleportDetails, setTeleportDetails] = useState<string | null>(null);
+  const [teleportDetailsBusy, setTeleportDetailsBusy] = useState(false);
+  const [teleportDetailsError, setTeleportDetailsError] = useState<string | null>(null);
   const teleportReady = Boolean(teleport?.enabled && teleport.binary);
 
   useEffect(() => {
@@ -255,6 +259,19 @@ export function SettingsPage() {
     }
   }
 
+  async function loadTeleportDetails() {
+    if (teleportDetailsBusy) return;
+    setTeleportDetailsBusy(true);
+    setTeleportDetailsError(null);
+    try {
+      setTeleportDetails(await teleportSessionDetails());
+    } catch (err) {
+      setTeleportDetailsError(describeError(err));
+    } finally {
+      setTeleportDetailsBusy(false);
+    }
+  }
+
   return (
     <section aria-label="Settings" className="page settings-page">
       <header className="page-head">
@@ -425,12 +442,23 @@ export function SettingsPage() {
                 {!teleportSessionError && teleportSession?.error && (
                   <p className="banner" role="alert" data-tone="danger">{teleportSession.error}</p>
                 )}
-                {teleportSession?.details && (
-                  <details className="advanced teleport-advanced">
-                    <summary>Session details</summary>
-                    <pre className="teleport-output">{teleportSession.details}</pre>
-                  </details>
-                )}
+                <details
+                  className="advanced teleport-advanced"
+                  onToggle={(event) => {
+                    if (event.currentTarget.open) void loadTeleportDetails();
+                  }}
+                >
+                  <summary>Session details</summary>
+                  {teleportDetailsError ? (
+                    <p className="banner" role="alert" data-tone="danger">{teleportDetailsError}</p>
+                  ) : (
+                    <pre className="teleport-output">
+                      {teleportDetailsBusy
+                        ? 'Loading session details…'
+                        : teleportDetails ?? 'No session output is available yet.'}
+                    </pre>
+                  )}
+                </details>
               </div>
             )}
           </>

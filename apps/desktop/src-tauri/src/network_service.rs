@@ -385,7 +385,7 @@ impl Services {
     /// Builds the validated route for a host that has an assigned
     /// `kind='teleport'` profile. The tsh binary uses the same discovery order
     /// as the session module: custom path, managed copy, then PATH.
-    pub(crate) fn teleport_route_for_host(
+    pub(crate) async fn teleport_route_for_host(
         &self,
         host_id: &str,
     ) -> Result<Option<TeleportRoute>, CommandError> {
@@ -416,9 +416,11 @@ impl Services {
             }
         };
         let known_hosts = crate::teleport::known_hosts_path()?;
-        TeleportRoute::new(tsh, &profile.proxy, &profile.cluster, known_hosts)
-            .map(Some)
-            .map_err(|e| invalid(e.to_string()))
+        let route = TeleportRoute::new(tsh.clone(), &profile.proxy, &profile.cluster, known_hosts)
+            .map_err(|e| invalid(e.to_string()))?;
+        // Stale tsh credentials must stop the route before `proxy ssh` starts.
+        crate::teleport_session::require_active_session(&tsh).await?;
+        Ok(Some(route))
     }
     pub(crate) async fn network_connect(
         &self,
@@ -946,7 +948,7 @@ mod teleport_profile_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_host_with_a_teleport_profile_probes_through_tsh_first() {
+    async fn an_active_teleport_session_probes_through_the_route_after_a_status_check() {
         use std::os::unix::fs::PermissionsExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -993,13 +995,16 @@ mod teleport_profile_tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let argv = dir.path().join("argv");
+        let calls = dir.path().join("calls");
         let managed = dir.path().join("teleport");
         std::fs::create_dir_all(&managed).expect("teleport dir");
         let tsh = managed.join("tsh");
+        let status = r#"{"active":{"cluster":"cluster.example.com","username":"alice","roles":["access"],"logins":["alice"],"valid_until":"2999-01-01T00:00:00Z"}}"#;
         std::fs::write(
             &tsh,
             format!(
-                "#!/bin/bash\nprintf '%s\\n' \"$@\" > '{}'\nexec 3<>/dev/tcp/127.0.0.1/{port}\ncat <&3 &\ncat >&3\nwait\n",
+                "#!/bin/bash\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"status\" ]; then\n  printf '%s' '{status}'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > '{}'\nexec 3<>/dev/tcp/127.0.0.1/{port}\ncat <&3 &\ncat >&3\nwait\n",
+                calls.display(),
                 argv.display()
             ),
         )
@@ -1033,6 +1038,12 @@ mod teleport_profile_tests {
         std::env::remove_var("TELEPORT_HOME");
         let probe = probe.expect("probe through the assigned Teleport route");
 
+        let recorded = std::fs::read_to_string(&calls).expect("tsh ran before the probe result");
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["status", "proxy"],
+            "the live session must be checked before proxy ssh"
+        );
         let recorded =
             std::fs::read_to_string(&argv).expect("fake tsh ran before the probe result");
         assert_eq!(
@@ -1047,6 +1058,71 @@ mod teleport_profile_tests {
         );
         assert_eq!(probe.observed.public_key_base64, expected);
         stop.cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_expired_teleport_session_blocks_the_probe_before_proxy_ssh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = dir.path().join("calls");
+        let argv = dir.path().join("argv");
+        let managed = dir.path().join("teleport");
+        std::fs::create_dir_all(&managed).expect("teleport dir");
+        let tsh = managed.join("tsh");
+        std::fs::write(
+            &tsh,
+            format!(
+                "#!/bin/bash\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"status\" ]; then\n  printf 'credentials have expired\\n' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                calls.display(),
+                argv.display()
+            ),
+        )
+        .expect("fake tsh");
+        std::fs::set_permissions(&tsh, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::write(
+            dir.path().join("known_hosts"),
+            "@cert-authority *.cluster.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\n",
+        )
+        .expect("known_hosts");
+
+        let mut services =
+            Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services");
+        services
+            .lock_db_pub()
+            .expect("db")
+            .set_setting("teleport.enabled", &serde_json::json!(true), now_ms())
+            .expect("enable Teleport");
+        services.teleport_dir = Some(dir.path().to_path_buf());
+
+        let host = services.host_save(host_input()).expect("host");
+        let profile = services
+            .teleport_profile_save(valid_profile())
+            .expect("profile");
+        services
+            .teleport_profile_assign(&host.id, Some(&profile.id))
+            .expect("assign");
+
+        let error = services
+            .host_probe(&host.id)
+            .await
+            .expect_err("an expired session blocks the probe");
+
+        assert_eq!(
+            error.message,
+            crate::teleport_session::SESSION_EXPIRED_MESSAGE
+        );
+        let recorded = std::fs::read_to_string(&calls).expect("status ran");
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec!["status"],
+            "proxy ssh must not start without a live session"
+        );
+        assert!(
+            !argv.exists(),
+            "proxy ssh must not run after an expired status"
+        );
     }
 
     #[test]

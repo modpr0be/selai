@@ -12,6 +12,7 @@ beforeEach(() => {
   });
   vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportOff);
   vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue(sessionIdle);
+  vi.spyOn(ipc, 'teleportSessionDetails').mockResolvedValue(null);
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -65,7 +66,6 @@ const sessionIdle: ipc.TeleportSessionStatus = {
   prompt: null,
   active: null,
   error: null,
-  details: null,
 };
 
 const sessionActive: ipc.TeleportSessionStatus = {
@@ -191,11 +191,30 @@ describe('SettingsPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'INTERNAL: The Teleport checksum did not match and the installed binary was not changed; try the install again.',
     );
-    const details = document.querySelector('details');
+    const details = screen.getByText('Technical details').closest('details');
     expect(details).not.toBeNull();
     expect(details?.open).toBe(false);
-    expect(details).toHaveTextContent('Technical details');
     expect(details).toHaveTextContent('SHA256 mismatch');
+  });
+
+  it('fetches redacted session details only after the details control opens', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue({
+      ...sessionActive,
+      details: 'ZZ_STATUS_VIEW_DETAILS',
+    } as unknown as ipc.TeleportSessionStatus);
+    const details = vi.spyOn(ipc, 'teleportSessionDetails')
+      .mockResolvedValue('$ tsh login\nVisit [redacted-url]\n');
+    render(<SettingsPage />);
+
+    const summary = await screen.findByText('Session details', { selector: 'summary' });
+    expect(details).not.toHaveBeenCalled();
+    expect(screen.queryByText(/ZZ_STATUS_VIEW_DETAILS/)).not.toBeInTheDocument();
+
+    fireEvent.click(summary);
+
+    await waitFor(() => expect(details).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/\[redacted-url\]/)).toBeVisible();
   });
 
   it('saves the update mode and a custom absolute tsh path', async () => {

@@ -725,7 +725,7 @@ impl Services {
         let (host, pins) = self.active_host_and_pins(id)?;
         let endpoint = Endpoint::new(host.hostname.clone(), host.port);
         let timeout = Duration::from_secs(u64::from(host.connect_timeout_seconds));
-        let route = self.teleport_route_for_host(host_id)?;
+        let route = self.teleport_route_for_host(host_id).await?;
         // The first probe must observe the key through the same route the
         // connection will use, so the trust prompt shows the real Teleport key.
         let observed = match &route {

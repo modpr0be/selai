@@ -97,9 +97,8 @@ export interface TeleportSessionStatus {
   verificationUrl: string | null;
   prompt: TeleportSessionPrompt | null;
   active: TeleportActiveSession | null;
-  /** One sentence for the card. Raw output stays in `details`. */
+  /** One sentence for the card. Raw output never travels in this shape. */
   error: string | null;
-  details: string | null;
 }
 
 export interface TeleportLoginInput {
@@ -122,6 +121,11 @@ export function teleportSessionAnswer(id: string, answer: string): Promise<Telep
 
 export function teleportSessionLogout(): Promise<TeleportSessionStatus> {
   return invoke<TeleportSessionStatus>('teleport_session_logout');
+}
+
+/** Redacted raw tsh output, fetched only when the user opens session details. */
+export function teleportSessionDetails(): Promise<string | null> {
+  return invoke<string | null>('teleport_session_details');
 }
 
 export function teleportSessionOpenUrl(): Promise<void> {
