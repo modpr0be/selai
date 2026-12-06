@@ -30,6 +30,10 @@ allow = [
   "MPL-2.0",
   "Unicode-3.0",
   "Zlib",
+  # SQLCipher source pulled by libsqlite3-sys 0.40 (rusqlite 0.43): SQLite's
+  # blessing and libtomcrypt's WTFPL are both permissive.
+  "blessing",
+  "WTFPL",
 ]
 
 [bans]

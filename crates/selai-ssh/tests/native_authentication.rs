@@ -26,10 +26,10 @@ impl server::Handler for Handler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &russh::keys::PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         self.auth.fetch_add(1, Ordering::SeqCst);
-        if self.ca.is_none() && user == "native-test" && key == &self.key {
+        if self.ca.is_none() && user == "native-test" && key.public_key == &self.key {
             self.key_verified = true;
             if self.mfa {
                 return Ok(server::Auth::Reject {
