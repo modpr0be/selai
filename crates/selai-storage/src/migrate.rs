@@ -53,6 +53,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 11,
         sql: include_str!("../migrations/0011_wsl_hosts.sql"),
     },
+    Migration {
+        version: 12,
+        sql: include_str!("../migrations/0012_teleport_routes.sql"),
+    },
 ];
 
 /// Applies every migration newer than the database's recorded version.

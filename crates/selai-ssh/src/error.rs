@@ -20,8 +20,9 @@ pub enum SshError {
         observed: ObservedHostKey,
         pinned_fingerprint: String,
     },
-    /// Server offered a host certificate; certificates are not accepted in v1.
-    #[error("server presented a host certificate, which v1 does not accept")]
+    /// Server offered a host certificate outside a Teleport route, which this
+    /// transport does not accept.
+    #[error("server presented a host certificate that this transport does not accept")]
     UnsupportedHostKey,
     #[error("authentication failed")]
     AuthFailed,

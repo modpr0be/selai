@@ -154,6 +154,7 @@ async fn attempt(
         pinned: if pinned { vec![pin] } else { vec![] },
         connect_timeout: Duration::from_secs(5),
         keepalive: None,
+        teleport: None,
     })
     .await;
     let result = match result {

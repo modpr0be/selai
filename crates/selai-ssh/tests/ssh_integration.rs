@@ -35,6 +35,7 @@ fn password_opts(
         pinned: pins,
         connect_timeout: LIMIT,
         keepalive: Some(Duration::from_secs(30)),
+        teleport: None,
     }
 }
 
@@ -159,6 +160,7 @@ async fn private_key_login_without_passphrase() {
         pinned: vec![host_pin()],
         connect_timeout: LIMIT,
         keepalive: None,
+        teleport: None,
     })
     .await
     .expect("key login");
@@ -188,6 +190,7 @@ async fn encrypted_key_needs_the_right_passphrase() {
         pinned: vec![host_pin()],
         connect_timeout: LIMIT,
         keepalive: None,
+        teleport: None,
     };
 
     let err = connect(with("wrong-passphrase"))
@@ -258,6 +261,7 @@ async fn closed_port_is_a_connect_failure_not_a_key_error() {
         pinned: vec![host_pin()],
         connect_timeout: LIMIT,
         keepalive: None,
+        teleport: None,
     })
     .await
     .expect_err("nothing listening");
@@ -278,6 +282,7 @@ async fn silent_server_hits_the_connect_timeout() {
         pinned: vec![host_pin()],
         connect_timeout: Duration::from_secs(2),
         keepalive: None,
+        teleport: None,
     })
     .await
     .expect_err("no banner");
@@ -304,6 +309,7 @@ async fn rsa_private_key_authenticates_with_sha2_only() {
             pinned: vec![host_pin()],
             connect_timeout: LIMIT,
             keepalive: None,
+            teleport: None,
         })
         .await
         .expect("RSA SHA-2 login");
@@ -335,6 +341,7 @@ async fn encrypted_rsa_pem_authenticates_from_vault_data_and_rejects_wrong_passp
         pinned: vec![host_pin()],
         connect_timeout: LIMIT,
         keepalive: None,
+        teleport: None,
     };
     let err = connect(with("wrong-passphrase"))
         .await
@@ -369,6 +376,7 @@ async fn rsa_sha1_only_server_is_rejected() {
         pinned: vec![host_pin()],
         connect_timeout: LIMIT,
         keepalive: None,
+        teleport: None,
     })
     .await
     .expect_err("SHA-1 must not be used");

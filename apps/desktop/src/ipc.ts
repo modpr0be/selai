@@ -13,6 +13,125 @@ export interface AppPaths {
   executablePath: string;
 }
 
+export type TeleportUpdateMode = 'auto' | 'manual';
+
+export interface TeleportBinary {
+  path: string;
+  source: 'custom' | 'managed' | 'path';
+  version: string | null;
+}
+
+export interface TeleportStatus {
+  enabled: boolean;
+  updateMode: TeleportUpdateMode;
+  customPath: string | null;
+  managedPath: string;
+  platform: string;
+  supported: boolean;
+  supportMessage: string | null;
+  binary: TeleportBinary | null;
+  recommendedVersion: string | null;
+  latestPublishedAt: string | null;
+  updateAvailable: boolean;
+  autoUpdateReady: boolean;
+  lastCheckAtMs: number | null;
+  /** One sentence for the card. Raw output stays in `lastDetails`. */
+  lastError: string | null;
+  lastDetails: string | null;
+}
+
+export interface TeleportSettingsInput {
+  enabled?: boolean;
+  updateMode?: TeleportUpdateMode;
+  customPath?: string;
+}
+
+export function teleportStatus(): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_status');
+}
+
+export function teleportSettingsSet(input: TeleportSettingsInput): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_settings_set', { input });
+}
+
+export function teleportCheckUpdate(): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_check_update');
+}
+
+export function teleportInstall(version?: string | null): Promise<TeleportStatus> {
+  return invoke<TeleportStatus>('teleport_install', { version: version ?? null });
+}
+
+export type TeleportSessionState =
+  | 'idle'
+  | 'starting'
+  | 'waiting'
+  | 'prompt'
+  | 'active'
+  | 'expired'
+  | 'error';
+
+export type TeleportPromptKind = 'password' | 'otp' | 'mfa';
+
+/** One pending tsh prompt. The answer is write-only and never echoed back. */
+export interface TeleportSessionPrompt {
+  id: string;
+  kind: TeleportPromptKind;
+  text: string;
+}
+
+export interface TeleportActiveSession {
+  username: string;
+  cluster: string;
+  roles: string[];
+  logins: string[];
+  /** RFC 3339 timestamp from `tsh status`. Format it in local time. */
+  validUntil: string;
+  expired: boolean;
+}
+
+export interface TeleportSessionStatus {
+  enabled: boolean;
+  state: TeleportSessionState;
+  /** Shown as an "Open sign-in page" action. Never auto-opened. */
+  verificationUrl: string | null;
+  prompt: TeleportSessionPrompt | null;
+  active: TeleportActiveSession | null;
+  /** One sentence for the card. Raw output never travels in this shape. */
+  error: string | null;
+}
+
+export interface TeleportLoginInput {
+  proxy: string;
+  user: string;
+  authConnector?: string | null;
+}
+
+export function teleportSessionStatus(): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_status');
+}
+
+export function teleportSessionLogin(input: TeleportLoginInput): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_login', { input });
+}
+
+export function teleportSessionAnswer(id: string, answer: string): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_answer', { id, answer });
+}
+
+export function teleportSessionLogout(): Promise<TeleportSessionStatus> {
+  return invoke<TeleportSessionStatus>('teleport_session_logout');
+}
+
+/** Redacted raw tsh output, fetched only when the user opens session details. */
+export function teleportSessionDetails(): Promise<string | null> {
+  return invoke<string | null>('teleport_session_details');
+}
+
+export function teleportSessionOpenUrl(): Promise<void> {
+  return invoke<void>('teleport_session_open_url');
+}
+
 export interface ReleaseUpdate {
   version: string;
   notes: string;
@@ -168,6 +287,38 @@ export const HOSTS_CHANGED = 'selai:hosts-changed';
 
 export function hostSave(input: HostInput): Promise<HostView> {
   return invoke<HostView>('host_save', { input });
+}
+
+/** Non-secret Teleport route metadata; the tsh session stays in ~/.tsh. */
+export interface TeleportProfile {
+  id: string;
+  proxy: string;
+  cluster: string;
+  user: string;
+}
+
+export interface TeleportProfileInput {
+  id?: string;
+  proxy: string;
+  cluster: string;
+  user: string;
+}
+
+export function teleportProfileList(): Promise<TeleportProfile[]> {
+  return invoke<TeleportProfile[]>('teleport_profile_list');
+}
+
+export function teleportProfileSave(input: TeleportProfileInput): Promise<TeleportProfile> {
+  return invoke<TeleportProfile>('teleport_profile_save', { input });
+}
+
+export function teleportProfileDelete(id: string): Promise<void> {
+  return invoke<void>('teleport_profile_delete', { id });
+}
+
+/** Assigns a Teleport profile to a host, or clears it with null. */
+export function teleportProfileAssign(hostId: string, profileId: string | null): Promise<HostView> {
+  return invoke<HostView>('teleport_profile_assign', { hostId, profileId });
 }
 
 /** Moves only the group membership; the backend preserves credentials and settings. */

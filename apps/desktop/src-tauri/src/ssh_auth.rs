@@ -432,6 +432,23 @@ fn proxy_helper() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, body: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let directory = path.parent().expect("executable directory");
+        let mut staged = tempfile::NamedTempFile::new_in(directory).expect("create fake tsh");
+        staged.write_all(body.as_bytes()).expect("write fake tsh");
+        staged.flush().expect("flush fake tsh");
+        // Close the file, set the mode, then rename into place so a spawn can
+        // never see a half-written or non-executable script.
+        let staged = staged.into_temp_path();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake tsh");
+        staged.persist(path).expect("install fake tsh");
+    }
+
     fn setup() -> (
         Arc<Registry>,
         NativeAuth,
@@ -593,5 +610,147 @@ mod tests {
         assert_eq!(dismissed.id, challenge.id);
         assert_eq!(dismissed.kind, "dismiss");
         assert!(registry.answer(&challenge.id, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tsh_stderr_stays_out_of_the_command_error_and_challenge() {
+        use selai_ssh::{connect, Auth, ConnectOptions, Endpoint, PinnedHostKey, TeleportRoute};
+
+        const SENTINEL: &str = "SENTINEL-TSH-STDERR-7f3a";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host_key = russh::keys::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[71; 32]),
+        );
+        let pin =
+            PinnedHostKey::from_openssh_line(&host_key.public_key().to_openssh().unwrap()).unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let stopping = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stopping.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((socket, _)) = accepted else { break };
+                let config = config.clone();
+                tokio::spawn(async move {
+                    struct Handler;
+                    impl russh::server::Handler for Handler {
+                        type Error = russh::Error;
+                    }
+                    let _ = russh::server::run_stream(config, socket, Handler).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let first = dir.path().join("first");
+        let tsh = dir.path().join("tsh");
+        write_executable(
+            &tsh,
+            &format!(
+                "#!/bin/bash\nprintf '{SENTINEL}\\n' >&2\nprintf 'call\\n' >> '{}'\n\
+                 if [ -f '{}' ]; then exit 1; fi\ntouch '{}'\n\
+                 exec 3<>/dev/tcp/127.0.0.1/{port}\ncat <&3 &\ncat >&3\nwait\n",
+                calls.display(),
+                first.display(),
+                first.display()
+            ),
+        );
+        let known_hosts = dir.path().join("known_hosts");
+        std::fs::write(
+            &known_hosts,
+            "@cert-authority *.cluster.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\n",
+        )
+        .unwrap();
+        let route = TeleportRoute::new(
+            &tsh,
+            "proxy.example.com:443",
+            "cluster.example.com",
+            &known_hosts,
+        )
+        .unwrap();
+
+        let registry = Arc::new(Registry::default());
+        let (events_tx, events) = mpsc::channel();
+        registry
+            .watch(Arc::new(move |challenge| {
+                let _ = events_tx.send(challenge);
+            }))
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let native = registry
+            .register(
+                "host-teleport".into(),
+                "Teleport test".into(),
+                AuthMethod::KeyboardInteractive,
+                None,
+                cancel,
+            )
+            .unwrap();
+        let token = native
+            .environment
+            .iter()
+            .find(|(key, _)| key == "SELAI_SSH_AUTH_TOKEN")
+            .unwrap()
+            .1
+            .clone();
+        // Keep the lease alive so the interaction text can be inspected after
+        // the failed connection has dropped its own copy.
+        let _watched = native.clone();
+
+        let error = connect(ConnectOptions {
+            endpoint: Endpoint::new("node.cluster.example.com", 22),
+            username: "alice".into(),
+            auth: Auth::Native(native),
+            pinned: vec![pin],
+            connect_timeout: Duration::from_secs(10),
+            keepalive: None,
+            teleport: Some(route),
+        })
+        .await
+        .expect_err("OpenSSH must fail when the proxy exits");
+        stop.cancel();
+
+        // The probe and the ProxyCommand both run the fake tsh. Without the
+        // stderr redirection, the second invocation's sentinel lands in the
+        // OpenSSH stderr that native.rs copies into the lease and error.
+        assert!(
+            std::fs::read_to_string(&calls)
+                .expect("calls")
+                .lines()
+                .count()
+                >= 2,
+            "the ProxyCommand never ran"
+        );
+        assert!(
+            !error.to_string().contains(SENTINEL),
+            "tsh stderr reached the command error: {error}"
+        );
+        {
+            let inner = registry.inner.lock().unwrap();
+            let registration = inner.registrations.get(&token).expect("registration");
+            assert!(
+                !registration.instructions.contains(SENTINEL),
+                "tsh stderr reached the interaction text: {}",
+                registration.instructions
+            );
+        }
+        while let Ok(challenge) = events.try_recv() {
+            assert!(
+                !challenge.instructions.contains(SENTINEL),
+                "tsh stderr reached a saved challenge: {}",
+                challenge.instructions
+            );
+        }
     }
 }

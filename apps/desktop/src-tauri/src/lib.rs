@@ -19,6 +19,8 @@ mod resource_limits;
 pub mod service;
 pub mod sftp_service;
 pub mod ssh_auth;
+pub mod teleport;
+pub mod teleport_session;
 pub mod terminal_flow;
 #[cfg(test)]
 mod terminal_tests;
@@ -52,12 +54,28 @@ pub fn run() {
         .manage(updates::UpdateService::default())
         .setup(|app| {
             selai_platform::start();
-            let vault = match app.path().app_data_dir() {
+            let data_dir = app.path().app_data_dir();
+            let teleport_dir = match &data_dir {
+                Ok(dir) => dir.clone(),
+                Err(_) => std::env::temp_dir().join("selai"),
+            };
+            let teleport = teleport::TeleportService::new(teleport_dir.clone());
+            app.manage(teleport.clone());
+            let session = teleport_session::TeleportSessionService::default();
+            app.manage(session.clone());
+            let vault = match data_dir {
                 Ok(dir) => vault_service::VaultManager::new(dir),
                 Err(err) => Err(CommandError::new(ErrorCode::StorageIo, err.to_string())),
             };
             if let Ok(manager) = &vault {
                 let manager = manager.clone();
+                let unlocked_session = session.clone();
+                let unlocked_teleport = teleport.clone();
+                // The vault lock cancels this watcher's token. Arming it at
+                // unlock means an idle Teleport session still logs out.
+                let _ = manager.watch_unlock(Arc::new(move |services| {
+                    unlocked_session.arm(&services, &unlocked_teleport);
+                }));
                 tauri::async_runtime::spawn(async move {
                     let mut maintained = std::time::Instant::now();
                     loop {
@@ -82,17 +100,33 @@ pub fn run() {
                 });
             }
             app.manage(AppState { vault });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(teleport::background_loop(handle));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             updates::update_check,
             updates::update_open,
+            teleport::teleport_status,
+            teleport::teleport_settings_set,
+            teleport::teleport_check_update,
+            teleport::teleport_install,
+            teleport_session::teleport_session_status,
+            teleport_session::teleport_session_login,
+            teleport_session::teleport_session_answer,
+            teleport_session::teleport_session_logout,
+            teleport_session::teleport_session_details,
+            teleport_session::teleport_session_open_url,
             network_commands::proxy_list,
             network_commands::forward_watch,
             network_commands::transfer_watch,
             network_commands::sftp_list,
             network_commands::proxy_save,
             network_commands::proxy_delete,
+            network_commands::teleport_profile_list,
+            network_commands::teleport_profile_save,
+            network_commands::teleport_profile_delete,
+            network_commands::teleport_profile_assign,
             network_commands::forward_list,
             network_commands::forward_save,
             network_commands::forward_start,

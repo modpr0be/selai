@@ -1,7 +1,10 @@
 //! Unlocked-vault IPC for file management and network profiles.
 use crate::{
-    dto::CommandError,
-    network_service::{ForwardProfile, ForwardView, ProxyInput, ProxyView},
+    dto::{CommandError, HostView},
+    network_service::{
+        ForwardProfile, ForwardView, ProxyInput, ProxyView, TeleportProfileInput,
+        TeleportProfileView,
+    },
     sftp_service::{DirectoryView, SftpView, TransferInput, TransferView},
     AppState,
 };
@@ -45,6 +48,33 @@ pub fn proxy_save(
 #[tauri::command]
 pub fn proxy_delete(state: State<'_, AppState>, id: String) -> Result<(), CommandError> {
     state.services()?.proxy_delete(&id)
+}
+#[tauri::command]
+pub fn teleport_profile_list(
+    state: State<'_, AppState>,
+) -> Result<Vec<TeleportProfileView>, CommandError> {
+    state.services()?.teleport_profile_list()
+}
+#[tauri::command]
+pub fn teleport_profile_save(
+    state: State<'_, AppState>,
+    input: TeleportProfileInput,
+) -> Result<TeleportProfileView, CommandError> {
+    state.services()?.teleport_profile_save(input)
+}
+#[tauri::command]
+pub fn teleport_profile_delete(state: State<'_, AppState>, id: String) -> Result<(), CommandError> {
+    state.services()?.teleport_profile_delete(&id)
+}
+#[tauri::command]
+pub fn teleport_profile_assign(
+    state: State<'_, AppState>,
+    host_id: String,
+    profile_id: Option<String>,
+) -> Result<HostView, CommandError> {
+    state
+        .services()?
+        .teleport_profile_assign(&host_id, profile_id.as_deref())
 }
 #[tauri::command]
 pub fn forward_list(state: State<'_, AppState>) -> Result<Vec<ForwardView>, CommandError> {

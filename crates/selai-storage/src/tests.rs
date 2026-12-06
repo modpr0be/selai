@@ -97,7 +97,7 @@ fn scalar(db: &Database, sql: &str) -> String {
 #[test]
 fn fresh_database_is_at_latest_version() {
     let db = db();
-    assert_eq!(db.schema_version().expect("version"), 11);
+    assert_eq!(db.schema_version().expect("version"), 12);
     let tables: i64 = db
         .conn()
         .query_row(
@@ -140,7 +140,7 @@ fn file_database_uses_wal_and_survives_reopen() {
         insert_host(&db, "00000000-0000-4000-8000-000000000001", "web").expect("insert");
     }
     let db = Database::open(&path).expect("reopen is a no-op migration");
-    assert_eq!(db.schema_version().expect("version"), 11);
+    assert_eq!(db.schema_version().expect("version"), 12);
     assert_eq!(scalar(&db, "PRAGMA foreign_keys"), "1");
     assert_eq!(
         scalar(&db, "SELECT label FROM hosts WHERE kind = 'ssh'"),
@@ -219,7 +219,7 @@ fn newer_schema_is_refused_not_downgraded() {
         err,
         StorageError::SchemaTooNew {
             found: 99,
-            supported: 11
+            supported: 12
         }
     ));
 }
@@ -576,7 +576,7 @@ fn existing_v2_database_upgrades_in_place_and_keeps_its_rows() {
     }
 
     let db = Database::open(&path).expect("upgrade on open");
-    assert_eq!(db.schema_version().expect("version"), 11);
+    assert_eq!(db.schema_version().expect("version"), 12);
     assert_eq!(
         scalar(&db, "SELECT COUNT(*) FROM hosts WHERE kind = 'ssh'"),
         "1"
@@ -590,6 +590,122 @@ fn existing_v2_database_upgrades_in_place_and_keeps_its_rows() {
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'ix_commands_host_state'",
     );
     assert_eq!(indexes, "1");
+}
+
+#[test]
+fn teleport_migration_preserves_profiles_and_host_assignments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("v11.sqlite3");
+    let host = "00000000-0000-4000-8000-000000000001";
+    {
+        // A database created before Teleport routes: migrations 1 through 11.
+        let mut conn = Connection::open(&path).expect("open");
+        conn.pragma_update(None, "foreign_keys", true).expect("fk");
+        migrate::apply(&mut conn, &migrate::MIGRATIONS[..11], T0).expect("v11");
+        conn.execute(
+            "INSERT INTO hosts(id, label, hostname, username, auth_method, created_at_ms, updated_at_ms)
+             VALUES (?1, 'legacy', 'host.example', 'ops', 'password', ?2, ?2)",
+            params![host, T0],
+        )
+        .expect("host row");
+        conn.execute(
+            "INSERT INTO network_profiles(id, kind, config_json, updated_at_ms)
+             VALUES ('proxy-1', 'proxy', '{\"id\":\"proxy-1\"}', ?1)",
+            params![T0],
+        )
+        .expect("proxy row");
+        conn.execute(
+            "INSERT INTO network_profiles(id, kind, config_json, updated_at_ms)
+             VALUES ('forward-1', 'forward', '{\"id\":\"forward-1\"}', ?1)",
+            params![T0],
+        )
+        .expect("forward row");
+        conn.execute(
+            "INSERT INTO host_proxies(host_id, proxy_id) VALUES (?1, 'proxy-1')",
+            params![host],
+        )
+        .expect("assignment");
+    }
+
+    let db = Database::open(&path).expect("upgrade on open");
+    assert_eq!(db.schema_version().expect("version"), 12);
+    assert_eq!(
+        db.network_profile("proxy-1", "proxy")
+            .expect("proxy profile"),
+        Some("{\"id\":\"proxy-1\"}".to_owned())
+    );
+    assert_eq!(
+        db.network_profile("forward-1", "forward")
+            .expect("forward profile"),
+        Some("{\"id\":\"forward-1\"}".to_owned())
+    );
+    assert_eq!(
+        db.host_proxy(host).expect("assignment"),
+        Some("proxy-1".to_owned())
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'network_profiles_kind'"
+        ),
+        "1"
+    );
+
+    // The host assignment still protects its proxy row.
+    let err = db
+        .conn()
+        .execute("DELETE FROM network_profiles WHERE id = 'proxy-1'", [])
+        .expect_err("an assigned proxy must not be deleted");
+    assert!(matches!(
+        StorageError::from(err),
+        StorageError::Constraint(_)
+    ));
+
+    // The rebuilt table accepts Teleport rows and still rejects unknown kinds.
+    let profile = "{\"id\":\"teleport-1\",\"proxy\":\"proxy.example.com:443\",\"cluster\":\"cluster.example.com\",\"user\":\"alice\"}";
+    db.save_teleport_profile("teleport-1", profile, T0)
+        .expect("teleport row");
+    assert_eq!(
+        db.teleport_profile("teleport-1").expect("read"),
+        Some(profile.to_owned())
+    );
+    let err = db
+        .conn()
+        .execute(
+            "INSERT INTO network_profiles(id, kind, config_json, updated_at_ms)
+             VALUES ('bad', 'bogus', '{}', ?1)",
+            params![T0],
+        )
+        .expect_err("unknown kind must fail");
+    assert!(matches!(
+        StorageError::from(err),
+        StorageError::Constraint(_)
+    ));
+}
+
+#[test]
+fn teleport_profile_helpers_round_trip() {
+    let db = db();
+    let first = "{\"id\":\"teleport-1\",\"proxy\":\"proxy.example.com:443\",\"cluster\":\"cluster.example.com\",\"user\":\"alice\"}";
+    let second = "{\"id\":\"teleport-2\",\"proxy\":\"proxy2.example.com:443\",\"cluster\":\"cluster2.example.com\",\"user\":\"bob\"}";
+    db.save_teleport_profile("teleport-1", first, T0)
+        .expect("save first");
+    db.save_teleport_profile("teleport-2", second, T0 + 1)
+        .expect("save second");
+    assert_eq!(
+        db.teleport_profile("teleport-1").expect("read"),
+        Some(first.to_owned())
+    );
+    assert_eq!(
+        db.teleport_profiles().expect("list"),
+        vec![second.to_owned(), first.to_owned()]
+    );
+    db.delete_teleport_profile("teleport-1").expect("delete");
+    assert_eq!(db.teleport_profile("teleport-1").expect("read"), None);
+    assert_eq!(
+        db.teleport_profiles().expect("list"),
+        vec![second.to_owned()]
+    );
 }
 
 #[test]

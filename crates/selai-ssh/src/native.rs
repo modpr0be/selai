@@ -1,5 +1,7 @@
 //! System OpenSSH backend for OS agents, certificates, hardware keys and SSO.
 //! Every process receives an isolated known_hosts file containing Selai's pins.
+//! A Teleport certificate pin adds the matching cluster CA line to that one
+//! file only; the exact certificate is compared before OpenSSH starts.
 use crate::{ConnectOptions, ShellEvent, SshError};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::{
@@ -59,6 +61,21 @@ fn option(args: &mut Vec<String>, key: &str, value: impl std::fmt::Display) {
     args.extend(["-o".into(), format!("{key}={value}")]);
 }
 
+/// OpenSSH checks the principals of a host certificate against the host name
+/// used for verification. A certificate pin therefore names the endpoint host,
+/// while every other pin keeps the stable `selai-pinned` alias.
+fn pin_alias(opts: &ConnectOptions) -> &str {
+    if opts.teleport.is_some() && opts.pinned.iter().any(is_certificate_pin) {
+        &opts.endpoint.host
+    } else {
+        "selai-pinned"
+    }
+}
+
+fn is_certificate_pin(pin: &crate::PinnedHostKey) -> bool {
+    pin.algorithm.ends_with("-cert-v01@openssh.com")
+}
+
 fn arguments(opts: &ConnectOptions, pin_file: &std::path::Path) -> Result<Vec<String>, SshError> {
     let crate::Auth::Native(auth) = &opts.auth else {
         return Err(SshError::AuthFailed);
@@ -76,7 +93,6 @@ fn arguments(opts: &ConnectOptions, pin_file: &std::path::Path) -> Result<Vec<St
             "GlobalKnownHostsFile",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         ),
-        ("HostKeyAlias", "selai-pinned"),
         ("CheckHostIP", "no"),
         ("VerifyHostKeyDNS", "no"),
         ("UpdateHostKeys", "no"),
@@ -90,6 +106,7 @@ fn arguments(opts: &ConnectOptions, pin_file: &std::path::Path) -> Result<Vec<St
     ] {
         option(&mut args, key, value);
     }
+    option(&mut args, "HostKeyAlias", pin_alias(opts));
     // OpenSSH supports quotes around whitespace-containing option values.
     let path = pin_file.to_string_lossy();
     if path.contains(['"', '\n', '\r']) {
@@ -106,16 +123,33 @@ fn arguments(opts: &ConnectOptions, pin_file: &std::path::Path) -> Result<Vec<St
         "ServerAliveInterval",
         opts.keepalive.unwrap_or_default().as_secs(),
     );
-    let mut algorithms = Vec::new();
+    let mut certificates = Vec::new();
+    let mut keys = Vec::new();
     for pin in &opts.pinned {
-        if pin.algorithm == "ssh-rsa" {
-            algorithms.extend(["rsa-sha2-512".to_owned(), "rsa-sha2-256".to_owned()]);
+        if let Some(plain) = pin.algorithm.strip_suffix("-cert-v01@openssh.com") {
+            certificates.push(pin.algorithm.clone());
+            // A Teleport certificate pin becomes a scoped @cert-authority line,
+            // and OpenSSH still checks the plain algorithm of the key inside the
+            // certificate. Add it only for that path; a non-Teleport
+            // certificate pin keeps the previous algorithm list.
+            if opts.teleport.is_some() {
+                if plain == "ssh-rsa" {
+                    keys.extend(["rsa-sha2-512".to_owned(), "rsa-sha2-256".to_owned()]);
+                } else {
+                    keys.push(plain.to_owned());
+                }
+            }
+        } else if pin.algorithm == "ssh-rsa" {
+            keys.extend(["rsa-sha2-512".to_owned(), "rsa-sha2-256".to_owned()]);
         } else {
-            algorithms.push(pin.algorithm.clone());
+            keys.push(pin.algorithm.clone());
         }
     }
-    algorithms.sort();
-    algorithms.dedup();
+    certificates.sort();
+    certificates.dedup();
+    keys.sort();
+    keys.dedup();
+    let algorithms = certificates.into_iter().chain(keys).collect::<Vec<_>>();
     option(&mut args, "HostKeyAlgorithms", algorithms.join(","));
     let preferred = match auth.method.as_str() {
         "auto" => None,
@@ -138,6 +172,11 @@ fn arguments(opts: &ConnectOptions, pin_file: &std::path::Path) -> Result<Vec<St
             ))
         }
     };
+    if let Some(route) = &opts.teleport {
+        let command =
+            route.proxy_command(&opts.username, &opts.endpoint.host, opts.endpoint.port)?;
+        option(&mut args, "ProxyCommand", command);
+    }
     if let Some(preferred) = preferred {
         option(&mut args, "PreferredAuthentications", preferred);
     }
@@ -146,7 +185,21 @@ fn arguments(opts: &ConnectOptions, pin_file: &std::path::Path) -> Result<Vec<St
     }
     if auth.method == "certificate" {
         option(&mut args, "IdentitiesOnly", "yes");
-        option(&mut args,"PubkeyAcceptedAlgorithms","ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com");
+        option(
+            &mut args,
+            "PubkeyAcceptedAlgorithms",
+            concat!(
+                "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,",
+                "rsa-sha2-512,rsa-sha2-256,",
+                "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,",
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,",
+                "rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,",
+                "sk-",
+                "ssh-ed25519-cert-v01@openssh.com,",
+                "sk-",
+                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            ),
+        );
     }
     if auth.method == "security_key" {
         if auth.identity.is_some() {
@@ -200,12 +253,33 @@ impl NativeSession {
         opts: &ConnectOptions,
         proxy: Option<crate::ProxyOptions>,
     ) -> Result<Arc<Self>, SshError> {
-        let observed = crate::host_key::probe_host_key_via_ref(
-            &opts.endpoint,
-            opts.connect_timeout,
-            proxy.as_ref(),
-        )
-        .await?;
+        if opts.teleport.is_some() && proxy.is_some() {
+            return Err(SshError::Protocol(
+                "A host cannot use an HTTP proxy and a Teleport route at the same time.".into(),
+            ));
+        }
+        // The route probe observes the real key the Teleport proxy presents.
+        // It runs before OpenSSH starts, so a wrong pin never reaches
+        // authentication.
+        let observed = match &opts.teleport {
+            Some(route) => {
+                crate::host_key::probe_host_key_teleport(
+                    &opts.endpoint,
+                    &opts.username,
+                    opts.connect_timeout,
+                    route,
+                )
+                .await?
+            }
+            None => {
+                crate::host_key::probe_host_key_via_ref(
+                    &opts.endpoint,
+                    opts.connect_timeout,
+                    proxy.as_ref(),
+                )
+                .await?
+            }
+        };
         if opts.pinned.is_empty() {
             return Err(SshError::HostKeyUnknown(observed));
         }
@@ -225,11 +299,27 @@ impl NativeSession {
         let pins = tempfile::Builder::new().prefix("selai-ssh-").tempdir()?;
         protect_pin_directory(pins.path()).await?;
         let pin_file = pins.path().join("known_hosts");
-        let contents = opts
-            .pinned
-            .iter()
-            .map(|p| format!("selai-pinned {} {}\n", p.algorithm, p.public_key_base64))
-            .collect::<String>();
+        let alias = pin_alias(opts);
+        let mut contents = String::new();
+        for pin in &opts.pinned {
+            // OpenSSH verifies host certificates only through a CA line. The
+            // exact certificate was already compared above; the CA key is
+            // scoped to this isolated file for this route.
+            if is_certificate_pin(pin) {
+                if let Some(route) = &opts.teleport {
+                    let ca = route.certificate_authority(&opts.endpoint.host, &observed)?;
+                    contents.push_str(&format!(
+                        "@cert-authority {alias} {} {}\n",
+                        ca.algorithm, ca.public_key_base64
+                    ));
+                    continue;
+                }
+            }
+            contents.push_str(&format!(
+                "{alias} {} {}\n",
+                pin.algorithm, pin.public_key_base64
+            ));
+        }
         std::fs::write(&pin_file, contents)?;
         let mut args = arguments(opts, &pin_file)?;
         auth.lease.message("");
@@ -827,5 +917,155 @@ impl NativeShell {
     }
     pub fn close(&self) {
         self.stop.cancel();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::{Auth, Endpoint, NativeAuth, TeleportRoute};
+    use tokio_util::sync::CancellationToken;
+
+    fn options(teleport: Option<TeleportRoute>) -> ConnectOptions {
+        ConnectOptions {
+            endpoint: Endpoint::new("node.cluster.example.com", 22),
+            username: "alice".into(),
+            auth: Auth::Native(NativeAuth {
+                method: "auto".into(),
+                identity: None,
+                helper: PathBuf::from("/bin/true"),
+                environment: Vec::new(),
+                lease: Arc::new(()),
+                cancel: CancellationToken::new(),
+            }),
+            pinned: Vec::new(),
+            connect_timeout: Duration::from_secs(5),
+            keepalive: None,
+            teleport,
+        }
+    }
+
+    fn route(dir: &std::path::Path) -> TeleportRoute {
+        TeleportRoute::new(
+            dir.join("tsh"),
+            "proxy.example.com:443",
+            "cluster.example.com",
+            dir.join("known_hosts"),
+        )
+        .expect("route")
+    }
+
+    #[test]
+    fn arguments_add_the_validated_proxy_command() {
+        let dir = tempfile::tempdir().expect("dir");
+        let route = route(dir.path());
+        let opts = options(Some(route));
+        let args = arguments(&opts, &dir.path().join("pins")).expect("arguments");
+        let command = args
+            .windows(2)
+            .find(|pair| pair[0] == "-o" && pair[1].starts_with("ProxyCommand="))
+            .expect("ProxyCommand option")[1]
+            .clone();
+        #[cfg(unix)]
+        let proxy = "--proxy='proxy.example.com:443'";
+        #[cfg(windows)]
+        let proxy = "--proxy=\"proxy.example.com:443\"";
+        assert_eq!(
+            command,
+            format!(
+                "ProxyCommand='{}' proxy ssh --cluster=cluster.example.com {proxy} %r@%h:%p {}",
+                dir.path().join("tsh").display(),
+                crate::teleport::PROXY_STDERR_NULL
+            )
+        );
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-l" && pair[1] == "alice"));
+    }
+
+    #[test]
+    fn non_teleport_certificate_pins_keep_only_the_certificate_algorithm() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut opts = options(None);
+        opts.pinned = vec![crate::PinnedHostKey {
+            algorithm: "ssh-ed25519-cert-v01@openssh.com".into(),
+            public_key_base64: "AAAA".into(),
+            fingerprint_sha256: "SHA256:test".into(),
+        }];
+        let args = arguments(&opts, &dir.path().join("pins")).expect("arguments");
+        let algorithms = args
+            .windows(2)
+            .find(|pair| pair[0] == "-o" && pair[1].starts_with("HostKeyAlgorithms="))
+            .expect("HostKeyAlgorithms option")[1]
+            .clone();
+        assert_eq!(
+            algorithms,
+            "HostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com"
+        );
+    }
+
+    #[test]
+    fn teleport_certificate_pins_add_the_plain_key_algorithm() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut opts = options(Some(route(dir.path())));
+        opts.pinned = vec![crate::PinnedHostKey {
+            algorithm: "ssh-ed25519-cert-v01@openssh.com".into(),
+            public_key_base64: "AAAA".into(),
+            fingerprint_sha256: "SHA256:test".into(),
+        }];
+        let args = arguments(&opts, &dir.path().join("pins")).expect("arguments");
+        let algorithms = args
+            .windows(2)
+            .find(|pair| pair[0] == "-o" && pair[1].starts_with("HostKeyAlgorithms="))
+            .expect("HostKeyAlgorithms option")[1]
+            .clone();
+        assert_eq!(
+            algorithms,
+            "HostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com,ssh-ed25519"
+        );
+    }
+
+    #[test]
+    fn certificate_authentication_keeps_plain_and_certificate_algorithms() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut opts = options(None);
+        match &mut opts.auth {
+            Auth::Native(auth) => auth.method = "certificate".into(),
+            _ => panic!("native auth"),
+        }
+        let args = arguments(&opts, &dir.path().join("pins")).expect("arguments");
+        let algorithms = args
+            .windows(2)
+            .find(|pair| pair[0] == "-o" && pair[1].starts_with("PubkeyAcceptedAlgorithms="))
+            .expect("PubkeyAcceptedAlgorithms option")[1]
+            .clone();
+        let list = algorithms
+            .strip_prefix("PubkeyAcceptedAlgorithms=")
+            .expect("option value")
+            .split(',')
+            .collect::<Vec<_>>();
+        assert!(list.contains(&"ssh-ed25519"), "{algorithms}");
+        assert!(
+            list.contains(&"ssh-ed25519-cert-v01@openssh.com"),
+            "{algorithms}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_and_an_http_proxy_are_rejected_together() {
+        let dir = tempfile::tempdir().expect("dir");
+        let proxy = crate::ProxyOptions {
+            endpoint: Endpoint::new("127.0.0.1", 8080),
+            kind: crate::ProxyKind::Http,
+            username: None,
+            password: None,
+        };
+        let error =
+            match NativeSession::connect(&options(Some(route(dir.path()))), Some(proxy)).await {
+                Ok(_) => panic!("route and proxy conflict"),
+                Err(error) => error,
+            };
+        assert!(error.to_string().contains("HTTP proxy"), "{error}");
     }
 }

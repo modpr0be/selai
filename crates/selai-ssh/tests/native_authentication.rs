@@ -382,6 +382,7 @@ impl Fixture {
             },
             connect_timeout: Duration::from_secs(5),
             keepalive: None,
+            teleport: None,
         }
     }
 }
