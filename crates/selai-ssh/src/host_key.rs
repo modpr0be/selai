@@ -303,7 +303,7 @@ pub async fn probe_host_key_teleport(
     // the node presents the exact certificate that Selai pins.
     config.preferred.host_key_certificates = config.preferred.key.clone();
     let config = Arc::new(config);
-    let mut spawned = route.spawn(username, &endpoint.host, endpoint.port)?;
+    let mut spawned = route.spawn(username, &endpoint.host, endpoint.port).await?;
     let stdin = spawned
         .stdin
         .take()

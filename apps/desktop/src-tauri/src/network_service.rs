@@ -419,7 +419,7 @@ impl Services {
         let route = TeleportRoute::new(tsh.clone(), &profile.proxy, &profile.cluster, known_hosts)
             .map_err(|e| invalid(e.to_string()))?;
         // Stale tsh credentials must stop the route before `proxy ssh` starts.
-        crate::teleport_session::require_active_session(&tsh).await?;
+        crate::teleport_session::require_active_session(&tsh, &profile.cluster).await?;
         Ok(Some(route))
     }
     pub(crate) async fn network_connect(

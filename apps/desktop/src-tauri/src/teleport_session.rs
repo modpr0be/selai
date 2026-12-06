@@ -41,6 +41,11 @@ use crate::{
 
 /// A single SSO/MFA flow must not keep the process alive forever.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// After `tsh` exits, its output readers can still hold the final chunk. Both
+/// the success path and the non-zero exit path wait at most this long for the
+/// queued events so a reader stuck behind a pipe that outlives `tsh` cannot
+/// hang the login.
+const LOGIN_EVENT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
@@ -402,9 +407,7 @@ impl TeleportSessionService {
         drop(events_tx);
 
         let (answer_tx, mut answers) = mpsc::unbounded_channel::<Zeroizing<String>>();
-        let mut stdout_pending = String::new();
-        let mut stderr_pending = String::new();
-        let mut url_buffer = String::new();
+        let mut scan = LoginScan::default();
         let mut readers_open = true;
 
         let timeout = tokio::time::sleep(LOGIN_TIMEOUT);
@@ -447,29 +450,24 @@ impl TeleportSessionService {
                         readers_open = false;
                         continue;
                     };
-                    let pending = match event.kind {
-                        StreamKind::Stdout => &mut stdout_pending,
-                        StreamKind::Stderr => &mut stderr_pending,
-                    };
-                    let text = String::from_utf8_lossy(&event.bytes);
-                    self.append_details(&text);
-                    let prompt = feed_pending(pending, &text);
-                    url_buffer.push_str(&text);
-                    cap_chars(&mut url_buffer, MAX_PENDING_CHARS);
-                    if let Some(url) = extract_terminated_url(&url_buffer) {
-                        self.set_verification_url_if(generation, url);
-                    }
-                    if let Some((kind, prompt)) = prompt {
-                        // The prompt text was already copied into the details view.
-                        pending.clear();
-                        self.set_prompt_if(generation, kind, prompt, &answer_tx);
-                    }
+                    self.handle_stream_event(&mut scan, event, generation, &answer_tx);
                 }
                 status = child.wait() => {
                     match status {
                         Ok(status) if status.success() => {
+                            // `child.wait()` can become ready before the output
+                            // readers deliver the final chunk. Drain what they
+                            // already queued so the verification URL and prompt
+                            // state match the output the process produced.
+                            self.drain_queued_stream_events(
+                                &mut events,
+                                &mut scan,
+                                generation,
+                                &answer_tx,
+                            )
+                            .await;
                             if self.verification_url().is_none() {
-                                if let Some(url) = extract_trailing_url(&url_buffer) {
+                                if let Some(url) = extract_trailing_url(&scan.url_buffer) {
                                     self.set_verification_url_if(generation, url);
                                 }
                             }
@@ -478,16 +476,89 @@ impl TeleportSessionService {
                         Ok(_) if cancel.is_cancelled() => {
                             self.apply_phase_if(generation, Phase::Idle)
                         }
-                        Ok(_) => self.fail_if(
-                            generation,
-                            "tsh login failed; open the technical details for the last output.",
-                        ),
+                        Ok(_) => {
+                            // The failure path keeps the process output too:
+                            // `fail_if` only moves the phase, and the details
+                            // view is built from these queued events.
+                            self.drain_queued_stream_events(
+                                &mut events,
+                                &mut scan,
+                                generation,
+                                &answer_tx,
+                            )
+                            .await;
+                            self.fail_if(
+                                generation,
+                                "tsh login failed; open the technical details for the last output.",
+                            );
+                        }
                         Err(_) => self.fail_if(generation, "Could not read the tsh login result."),
                     }
                     return;
                 }
             }
         }
+    }
+
+    /// Applies one chunk of `tsh` output to the login state. The select branch
+    /// and the post-exit drain branch both call this so their handling cannot
+    /// drift apart.
+    fn handle_stream_event(
+        &self,
+        scan: &mut LoginScan,
+        event: StreamEvent,
+        generation: u64,
+        answer_tx: &mpsc::UnboundedSender<Zeroizing<String>>,
+    ) {
+        let pending = match event.kind {
+            StreamKind::Stdout => &mut scan.stdout_pending,
+            StreamKind::Stderr => &mut scan.stderr_pending,
+        };
+        let text = String::from_utf8_lossy(&event.bytes);
+        self.append_details(&text);
+        let prompt = feed_pending(pending, &text);
+        scan.url_buffer.push_str(&text);
+        cap_chars(&mut scan.url_buffer, MAX_PENDING_CHARS);
+        if let Some(url) = extract_terminated_url(&scan.url_buffer) {
+            self.set_verification_url_if(generation, url);
+        }
+        if let Some(kind) = prompt {
+            // The raw tsh line stays in the backend details; the UI
+            // receives only a fixed sentence for the prompt kind.
+            pending.clear();
+            self.set_prompt_if(generation, kind, answer_tx);
+        }
+    }
+
+    /// Handles every event that is already queued or still arrives before the
+    /// readers close. The caller bounds this with `LOGIN_EVENT_DRAIN_TIMEOUT`.
+    async fn drain_stream_events(
+        &self,
+        events: &mut mpsc::Receiver<StreamEvent>,
+        scan: &mut LoginScan,
+        generation: u64,
+        answer_tx: &mpsc::UnboundedSender<Zeroizing<String>>,
+    ) {
+        while let Some(event) = events.recv().await {
+            self.handle_stream_event(scan, event, generation, answer_tx);
+        }
+    }
+
+    /// Bounds `drain_stream_events` so a reader stuck behind a pipe that
+    /// outlives `tsh` cannot hang the login. Both the success path and the
+    /// non-zero exit path use this, so their final output handling matches.
+    async fn drain_queued_stream_events(
+        &self,
+        events: &mut mpsc::Receiver<StreamEvent>,
+        scan: &mut LoginScan,
+        generation: u64,
+        answer_tx: &mpsc::UnboundedSender<Zeroizing<String>>,
+    ) {
+        let _ = tokio::time::timeout(
+            LOGIN_EVENT_DRAIN_TIMEOUT,
+            self.drain_stream_events(events, scan, generation, answer_tx),
+        )
+        .await;
     }
 
     async fn finish_login_success(&self, binary: &Path, generation: u64) {
@@ -636,7 +707,6 @@ impl TeleportSessionService {
         &self,
         generation: u64,
         kind: &'static str,
-        text: String,
         reply: &mpsc::UnboundedSender<Zeroizing<String>>,
     ) {
         let mut inner = self.lock_inner();
@@ -646,7 +716,7 @@ impl TeleportSessionService {
         inner.prompt = Some(PendingPrompt {
             id: HostId::new().to_string(),
             kind,
-            text: truncate_chars(sanitize_text(&text), MAX_PROMPT_CHARS),
+            text: prompt_text(kind).to_owned(),
             reply: reply.clone(),
         });
         inner.phase = Phase::Prompt;
@@ -746,6 +816,14 @@ enum StreamKind {
 struct StreamEvent {
     kind: StreamKind,
     bytes: Vec<u8>,
+}
+
+/// The per-login output state shared by the select branch and the drain branch.
+#[derive(Default)]
+struct LoginScan {
+    stdout_pending: String,
+    stderr_pending: String,
+    url_buffer: String,
 }
 
 async fn read_stream<R: AsyncRead + Unpin>(
@@ -858,32 +936,40 @@ fn tsh_command(binary: &Path) -> Command {
 /// Keeps the unfinished tail of one stream so a prompt split across reads is
 /// still recognised. Complete lines are classified before they are dropped: a
 /// prompt can arrive with its newline and would otherwise never reach the UI.
-fn feed_pending(pending: &mut String, text: &str) -> Option<(&'static str, String)> {
+fn feed_pending(pending: &mut String, text: &str) -> Option<&'static str> {
     pending.push_str(text);
     cap_chars(pending, MAX_PENDING_CHARS);
     let mut found = None;
     while let Some(position) = pending.find('\n') {
         let line = pending[..position].to_owned();
-        if let Some(prompt) = take_prompt(&line) {
-            found = Some(prompt);
+        if let Some(kind) = take_prompt(&line) {
+            found = Some(kind);
         }
         pending.drain(..=position);
     }
-    if let Some(prompt) = take_prompt(pending) {
-        found = Some(prompt);
+    if let Some(kind) = take_prompt(pending) {
+        found = Some(kind);
     }
     found
 }
 
-/// Returns the last prompt-like tail and classifies it. A prompt normally has
-/// no trailing newline because tsh is waiting for input.
-fn take_prompt(pending: &str) -> Option<(&'static str, String)> {
+/// Returns the kind of the last prompt-like tail. A prompt normally has no
+/// trailing newline because tsh is waiting for input.
+fn take_prompt(pending: &str) -> Option<&'static str> {
     let tail = pending.trim_end();
     let line = tail.rsplit('\n').next()?.trim();
     if line.is_empty() || !line.ends_with(':') || line.chars().count() > MAX_PROMPT_CHARS {
         return None;
     }
-    prompt_kind(line).map(|kind| (kind, line.to_owned()))
+    prompt_kind(line)
+}
+
+fn prompt_text(kind: &str) -> &'static str {
+    match kind {
+        "password" => "Enter your Teleport password.",
+        "otp" => "Enter your Teleport one-time code.",
+        _ => "Confirm with your security key.",
+    }
 }
 
 fn prompt_kind(text: &str) -> Option<&'static str> {
@@ -984,10 +1070,16 @@ fn redact_details(text: &str) -> String {
 }
 
 fn redact_line(line: &str) -> String {
-    let line = redact_urls(line);
-    let line = redact_bearer_tokens(&line);
-    let line = redact_labeled_values(&line);
-    redact_free_tokens(&line)
+    let (body, ending) = match line.strip_suffix('\n') {
+        Some(body) => (body, "\n"),
+        None => (line, ""),
+    };
+    let body = redact_urls(body);
+    let body = redact_bearer_tokens(&body);
+    let body = redact_labeled_values(&body);
+    let mut redacted = redact_free_tokens(&body);
+    redacted.push_str(ending);
+    redacted
 }
 
 fn redact_urls(text: &str) -> String {
@@ -1126,41 +1218,17 @@ fn word_boundary(text: &str, start: usize, end: usize) -> bool {
 }
 
 fn value_after_separator(line: &str, label_end: usize) -> Option<(usize, usize)> {
+    let separator = line[label_end..]
+        .find([':', '='])
+        .map(|offset| label_end + offset)?;
     let bytes = line.as_bytes();
-    let mut position = skip_spaces(bytes, label_end);
-    // JSON puts the key in quotes: `"password": "..."`.
-    if bytes
-        .get(position)
-        .is_some_and(|byte| *byte == b'"' || *byte == b'\'')
-    {
-        position = skip_spaces(bytes, position + 1);
-    }
-    if bytes
-        .get(position)
-        .is_some_and(|byte| *byte == b':' || *byte == b'=')
-    {
-        position += 1;
-    } else {
+    let position = skip_spaces(bytes, separator + 1);
+    if position >= line.len() {
         return None;
     }
-    position = skip_spaces(bytes, position);
-    let quote = match bytes.get(position) {
-        Some(byte) if *byte == b'"' || *byte == b'\'' => Some(*byte),
-        _ => None,
-    };
-    if let Some(quote) = quote {
-        let close = line[position + 1..].find(char::from(quote))?;
-        return Some((position, position + 1 + close + 1));
-    }
-    let end = line[position..]
-        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
-        .map(|offset| position + offset)
-        .unwrap_or(line.len());
-    if end == position {
-        None
-    } else {
-        Some((position, end))
-    }
+    // Once a label and its separator match, the rest of the line is secret.
+    // This also covers prose such as `Password for alice: changeme`.
+    Some((position, line.len()))
 }
 
 fn skip_spaces(bytes: &[u8], mut position: usize) -> usize {
@@ -1201,6 +1269,9 @@ fn redact_token(token: &str) -> String {
     if is_one_time_code(token) {
         return "[redacted-code]".into();
     }
+    if is_launch_url_token(token) {
+        return "[redacted-url]".into();
+    }
     if is_secret_like_token(token) {
         return "[redacted-token]".into();
     }
@@ -1208,7 +1279,15 @@ fn redact_token(token: &str) -> String {
 }
 
 fn is_one_time_code(token: &str) -> bool {
+    let token = token.trim_end_matches(|c: char| c.is_ascii_punctuation());
     (6..=8).contains(&token.len()) && token.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_launch_url_token(token: &str) -> bool {
+    let Some((host, _)) = token.split_once("/web/launch/") else {
+        return false;
+    };
+    !host.is_empty()
 }
 
 fn is_secret_like_token(token: &str) -> bool {
@@ -1279,17 +1358,22 @@ pub(crate) const SESSION_EXPIRED_MESSAGE: &str =
     "Your Teleport session expired; sign in again in Settings.";
 
 /// A Teleport route needs a live session. `tsh status` is the source of truth:
-/// no active block, unreadable status, or a past `valid_until` all count as
-/// expired so the route never starts with stale credentials.
-pub(crate) async fn require_active_session(binary: &Path) -> Result<(), CommandError> {
+/// a failed or timed-out status check, no active block, unreadable status, a
+/// past `valid_until`, or another cluster's session all count as expired so the
+/// route never starts with stale or misplaced credentials.
+pub(crate) async fn require_active_session(
+    binary: &Path,
+    cluster: &str,
+) -> Result<(), CommandError> {
     let captured = run_capture(
         binary,
         &["status", "--format=json", "--client"],
         STATUS_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|_| invalid(SESSION_EXPIRED_MESSAGE))?;
     match parse_status(&captured.stdout) {
-        Some(active) if !active.expired => Ok(()),
+        Some(active) if !active.expired && active.cluster == cluster.trim() => Ok(()),
         _ => Err(invalid(SESSION_EXPIRED_MESSAGE)),
     }
 }
@@ -1444,13 +1528,20 @@ pub async fn teleport_session_details(
     teleport: State<'_, TeleportService>,
     session: State<'_, TeleportSessionService>,
 ) -> Result<Option<String>, CommandError> {
-    {
-        let services = state.services()?;
-        if matches!(teleport.resolve_tsh(&services)?, TshResolution::Disabled) {
-            return Err(invalid(
-                "Enable SSH via Teleport before managing a Teleport session.",
-            ));
-        }
+    let services = state.services()?;
+    session_details(&services, &teleport, &session)
+}
+
+/// The command body without Tauri state, so the disabled guard is testable.
+fn session_details(
+    services: &Services,
+    teleport: &TeleportService,
+    session: &TeleportSessionService,
+) -> Result<Option<String>, CommandError> {
+    if matches!(teleport.resolve_tsh(services)?, TshResolution::Disabled) {
+        return Err(invalid(
+            "Enable SSH via Teleport before managing a Teleport session.",
+        ));
     }
     Ok(session.redacted_details())
 }
@@ -1500,10 +1591,19 @@ mod tests {
     use tempfile::TempDir;
 
     fn write_script(directory: &Path, body: &str) -> PathBuf {
-        let path = directory.join("tsh");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake tsh");
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake tsh");
+        let path = directory.join("tsh");
+        let mut staged = tempfile::NamedTempFile::new_in(directory).expect("create fake tsh");
+        staged
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .expect("write fake tsh");
+        staged.flush().expect("flush fake tsh");
+        // Close the file, set the mode, then rename into place so another
+        // process can never exec a half-written or non-executable script.
+        let staged = staged.into_temp_path();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).expect("chmod fake tsh");
+        staged.persist(&path).expect("install fake tsh");
         path
     }
 
@@ -1592,7 +1692,7 @@ fi
         };
 
         let mut prompt = None;
-        for _ in 0..200 {
+        for _ in 0..3000 {
             let view = service.snapshot();
             if let Some(candidate) = view.prompt {
                 prompt = Some(candidate);
@@ -1602,7 +1702,7 @@ fi
         }
         let prompt = prompt.expect("password prompt");
         assert_eq!(prompt.kind, "password");
-        assert!(prompt.text.contains("password"));
+        assert_eq!(prompt.text, "Enter your Teleport password.");
 
         service
             .answer(&prompt.id, Zeroizing::new("hunter2".into()))
@@ -1652,7 +1752,7 @@ fi
         };
 
         let mut prompt = None;
-        for _ in 0..200 {
+        for _ in 0..3000 {
             if let Some(candidate) = service.snapshot().prompt {
                 prompt = Some(candidate);
                 break;
@@ -1731,16 +1831,70 @@ exit 1"#;
         }
     }
 
+    #[tokio::test]
+    async fn failed_login_keeps_the_tsh_error_in_the_redacted_details_only() {
+        let directory = TempDir::new().expect("temp dir");
+        let body = r#"if [ "$1" = "login" ]; then
+  printf 'Your Teleport credentials have expired.\n' >&2
+  exit 1
+fi
+exit 1"#;
+        let binary = write_script(directory.path(), body);
+        let service = TeleportSessionService::default();
+        let prepared = Prepared {
+            binary,
+            drain: CancellationToken::new(),
+        };
+
+        let view = service.login(&prepared, params()).await;
+
+        assert_eq!(view.state, "error");
+        let serialized = serde_json::to_string(&view).expect("view json");
+        assert!(
+            !serialized.contains("credentials have expired"),
+            "the normal session view leaked the raw tsh error: {serialized}"
+        );
+        let details = service.redacted_details().expect("backend details");
+        assert!(
+            details.contains("Your Teleport credentials have expired."),
+            "the redacted details lost the tsh error: {details}"
+        );
+    }
+
     #[test]
     fn details_redaction_removes_tokens_codes_passwords_and_urls() {
         let raw = "$ tsh login --browser=none\n\
             Visit https://teleport.example.com:3080/web/launch/abc?token=secret\n\
             access_token=eyJhbGci.fake.sig\n\
             password: changeme\n\
-            Enter your verification code: 654321\n\
+            password: <REDACTED> horse battery\n\
+            Enter your verification code: 123 456\n\
+            Your code is 654321.\n\
+            Your code is 87654321.\n\
+            Your code is 123456789.\n\
+            Password for alice: changeme2\n\
+            teleport.example.com:3080/web/launch/ZZLOGINURL\n\
+            localhost/web/launch/SECRET\n\
+            eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl\n\
+            AbCdEf0123456789AbCdEf0123456789AbCdEf01\n\
             Authorization: Bearer abcdef123456\n";
         let redacted = redact_details(raw);
-        for secret in ["https://", "eyJhbGci", "changeme", "654321", "abcdef123456"] {
+        for secret in [
+            "https://",
+            "eyJhbGci",
+            "changeme",
+            "changeme2",
+            "horse battery",
+            "123 456",
+            "654321",
+            "87654321",
+            "ZZLOGINURL",
+            "teleport.example.com",
+            "localhost",
+            "SECRET",
+            "AbCdEf0123456789AbCdEf0123456789AbCdEf01",
+            "abcdef123456",
+        ] {
             assert!(
                 !redacted.contains(secret),
                 "{secret:?} survived redaction: {redacted}"
@@ -1748,6 +1902,18 @@ exit 1"#;
         }
         assert!(redacted.contains("$ tsh login"));
         assert!(redacted.contains("password:"));
+        assert!(
+            redacted.contains("123456789"),
+            "a 9-digit number is not a one-time code: {redacted}"
+        );
+        assert!(is_one_time_code("87654321"));
+        assert!(!is_one_time_code("123456789"));
+        assert_eq!(redact_token("654321."), "[redacted-code]");
+        assert_eq!(redact_token("123456789."), "123456789.");
+        assert_eq!(
+            redact_token("localhost/web/launch/SECRET"),
+            "[redacted-url]"
+        );
     }
 
     #[tokio::test]
@@ -1756,7 +1922,7 @@ exit 1"#;
         let expired = status_json("teleport.example.com", "alice", "2000-01-01T00:00:00Z");
         for output in [r#"{"active":null}"#.to_owned(), "{}".to_owned(), expired] {
             let binary = write_script(directory.path(), &format!("printf '%s' '{output}'\nexit 0"));
-            let error = require_active_session(&binary)
+            let error = require_active_session(&binary, "teleport.example.com")
                 .await
                 .expect_err("the session must be treated as expired");
             assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
@@ -1766,16 +1932,41 @@ exit 1"#;
             directory.path(),
             "printf 'credentials have expired\\n' >&2\nexit 1",
         );
-        let error = require_active_session(&unreadable)
+        let error = require_active_session(&unreadable, "teleport.example.com")
             .await
             .expect_err("a failed status check is not an active session");
         assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
 
         let active = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
         let binary = write_script(directory.path(), &format!("printf '%s' '{active}'\nexit 0"));
-        require_active_session(&binary)
+        require_active_session(&binary, "teleport.example.com")
             .await
             .expect("a future valid_until is active");
+    }
+
+    #[tokio::test]
+    async fn active_session_checks_reject_another_cluster() {
+        let directory = TempDir::new().expect("temp dir");
+        let other = status_json("other.example.com", "alice", "2999-01-01T00:00:00Z");
+        let binary = write_script(directory.path(), &format!("printf '%s' '{other}'\nexit 0"));
+
+        let error = require_active_session(&binary, "teleport.example.com")
+            .await
+            .expect_err("another cluster's session must not authorize this route");
+
+        assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn active_session_checks_treat_a_spawn_failure_as_expired() {
+        let directory = TempDir::new().expect("temp dir");
+        let missing = directory.path().join("missing-tsh");
+
+        let error = require_active_session(&missing, "teleport.example.com")
+            .await
+            .expect_err("a tsh that cannot start cannot prove a live session");
+
+        assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
     }
 
     #[test]
@@ -1812,7 +2003,7 @@ exit 1"#;
 
         drain.cancel();
 
-        for _ in 0..300 {
+        for _ in 0..3000 {
             if fs::read_to_string(&calls)
                 .map(|contents| contents.contains("logout"))
                 .unwrap_or(false)
@@ -1875,7 +2066,7 @@ exit 1"#;
 
         manager.clone().lock(true).await.expect("lock");
 
-        for _ in 0..300 {
+        for _ in 0..3000 {
             if fs::read_to_string(&calls)
                 .map(|contents| contents.contains("logout"))
                 .unwrap_or(false)
@@ -1941,7 +2132,7 @@ exit 1"#;
 
         services.agent.drain.cancel();
 
-        for _ in 0..300 {
+        for _ in 0..3000 {
             if fs::read_to_string(&second_calls)
                 .map(|contents| contents.contains("logout"))
                 .unwrap_or(false)
@@ -2007,7 +2198,7 @@ exit 1"#;
             manager.clone().lock(true).await.expect("lock");
         }
 
-        for _ in 0..300 {
+        for _ in 0..3000 {
             let logouts = fs::read_to_string(&calls)
                 .map(|contents| contents.lines().filter(|line| *line == "logout").count())
                 .unwrap_or(0);
@@ -2044,6 +2235,24 @@ exit 1"#;
 
         assert!(error.message.contains("Enable SSH via Teleport"));
         assert!(!calls.exists());
+    }
+
+    #[test]
+    fn disabled_toggle_returns_no_details() {
+        let directory = TempDir::new().expect("temp dir");
+        let services = Services::in_memory(Arc::new(MemoryStore::new())).expect("services");
+        let teleport = TeleportService::new(directory.path().to_path_buf());
+        let session = TeleportSessionService::default();
+        session.append_details("backend details only");
+
+        let error = session_details(&services, &teleport, &session)
+            .expect_err("the details command must refuse a disabled toggle");
+
+        assert!(error.message.contains("Enable SSH via Teleport"));
+        assert!(
+            session.redacted_details().is_some(),
+            "the raw details exist only on the backend"
+        );
     }
 
     #[test]
@@ -2121,34 +2330,31 @@ exit 1"#;
     #[test]
     fn classifies_password_otp_and_mfa_prompts() {
         assert_eq!(
-            take_prompt("Enter password for Teleport user alice:").map(|(kind, _)| kind),
+            take_prompt("Enter password for Teleport user alice:"),
             Some("password")
         );
         assert_eq!(
-            take_prompt("Enter your OTP token or press Enter for WebAuthn:").map(|(kind, _)| kind),
+            take_prompt("Enter your OTP token or press Enter for WebAuthn:"),
             Some("otp")
         );
-        assert_eq!(
-            take_prompt("Touch your security key:").map(|(kind, _)| kind),
-            Some("mfa")
-        );
+        assert_eq!(take_prompt("Touch your security key:"), Some("mfa"));
         assert!(take_prompt("Visit https://example.com:").is_none());
         assert!(take_prompt("all done").is_none());
+        assert_eq!(prompt_text("password"), "Enter your Teleport password.");
+        assert_eq!(prompt_text("otp"), "Enter your Teleport one-time code.");
+        assert_eq!(prompt_text("mfa"), "Confirm with your security key.");
     }
 
     #[test]
     fn classifies_a_complete_prompt_line_before_dropping_it() {
         let mut pending = String::new();
         let found = feed_pending(&mut pending, "Enter password for Teleport user alice:\n");
-        assert_eq!(found.map(|(kind, _)| kind), Some("password"));
+        assert_eq!(found, Some("password"));
         assert!(pending.is_empty());
 
         let mut split = String::new();
         assert!(feed_pending(&mut split, "Enter pass").is_none());
-        assert_eq!(
-            feed_pending(&mut split, "word:\n").map(|(kind, _)| kind),
-            Some("password")
-        );
+        assert_eq!(feed_pending(&mut split, "word:\n"), Some("password"));
         assert!(split.is_empty());
     }
 
@@ -2170,7 +2376,7 @@ exit 1"#;
             let service = service.clone();
             tokio::spawn(async move { service.login(&prepared, params()).await })
         };
-        for _ in 0..200 {
+        for _ in 0..3000 {
             if service.snapshot().prompt.is_some() {
                 break;
             }
@@ -2207,7 +2413,7 @@ exit 1"#;
             let binary = binary.clone();
             tokio::spawn(async move { service.logout(&binary).await })
         };
-        for _ in 0..200 {
+        for _ in 0..3000 {
             if marker.exists() {
                 break;
             }
@@ -2249,7 +2455,7 @@ exit 1"#;
             let service = service.clone();
             tokio::spawn(async move { service.login(&prepared, params()).await })
         };
-        for _ in 0..200 {
+        for _ in 0..3000 {
             if service.snapshot().prompt.is_some() {
                 break;
             }

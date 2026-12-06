@@ -12,6 +12,7 @@ use std::{
     pin::Pin,
     process::Stdio,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::{
@@ -29,6 +30,12 @@ pub(crate) const PROXY_STDERR_NULL: &str = if cfg!(windows) {
 } else {
     "2>/dev/null"
 };
+
+/// A script that was just replaced can stay open for writing in another
+/// process for a moment; the kernel refuses to execute it with `ETXTBSY`.
+/// Retry a bounded number of times before reporting the spawn failure.
+const SPAWN_MAX_ATTEMPTS: usize = 3;
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Everything needed to run one Teleport SSH route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,7 +211,7 @@ impl TeleportRoute {
 
     /// Starts `tsh proxy ssh` with the validated destination. The child uses
     /// stdio as the SSH transport and is killed when dropped.
-    pub(crate) fn spawn(
+    pub(crate) async fn spawn(
         &self,
         username: &str,
         hostname: &str,
@@ -225,9 +232,24 @@ impl TeleportRoute {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        command.spawn().map_err(|_| {
-            invalid("The tsh binary could not start. Check the Teleport binary path in Settings.")
-        })
+        let mut attempt = 1;
+        loop {
+            match command.spawn() {
+                Ok(child) => return Ok(child),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt < SPAWN_MAX_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(SPAWN_RETRY_DELAY).await;
+                }
+                Err(_) => {
+                    return Err(invalid(
+                        "The tsh binary could not start. Check the Teleport binary path in Settings.",
+                    ));
+                }
+            }
+        }
     }
 
     /// Confirms that `tsh` lists this host in its known_hosts file. The file's
@@ -606,12 +628,21 @@ mod tests {
     }
 
     fn write_executable(path: &Path, body: &str) {
-        std::fs::write(path, body).expect("write executable");
+        use std::io::Write;
+        let directory = path.parent().expect("executable directory");
+        let mut staged = tempfile::NamedTempFile::new_in(directory).expect("create executable");
+        staged.write_all(body.as_bytes()).expect("write executable");
+        staged.flush().expect("flush executable");
+        // Close the file, set the mode, then rename into place so a spawn can
+        // never see a half-written or non-executable script.
+        let staged = staged.into_temp_path();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
         }
+        staged.persist(path).expect("install executable");
     }
 
     fn write_script(dir: &Path, body: &str) -> PathBuf {
@@ -921,6 +952,35 @@ mod tests {
             public,
             _stop: stop,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_retries_when_the_script_is_open_for_writing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(dir.path(), "#!/bin/sh\nexit 0\n");
+        let route = route(&script, &known_hosts(dir.path()));
+        // A writable handle makes the kernel reject exec with ETXTBSY. Poll the
+        // future once so the first spawn attempt runs while the handle is open.
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .expect("hold the script open for writing");
+        let spawning = route.spawn("alice", "node.cluster.example.com", 22);
+        tokio::pin!(spawning);
+        let first = tokio::time::timeout(Duration::ZERO, &mut spawning).await;
+        assert!(
+            first.is_err(),
+            "the first spawn attempt must fail while the script is open for writing"
+        );
+        // Closing the handle lets the retry execute the script.
+        drop(held);
+        let mut child = spawning.await.expect("spawn retries after the close");
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("the child exits")
+            .expect("the child status");
+        assert!(status.success(), "the child failed: {status}");
     }
 
     #[cfg(unix)]

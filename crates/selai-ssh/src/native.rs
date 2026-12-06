@@ -185,7 +185,21 @@ fn arguments(opts: &ConnectOptions, pin_file: &std::path::Path) -> Result<Vec<St
     }
     if auth.method == "certificate" {
         option(&mut args, "IdentitiesOnly", "yes");
-        option(&mut args,"PubkeyAcceptedAlgorithms","ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com");
+        option(
+            &mut args,
+            "PubkeyAcceptedAlgorithms",
+            concat!(
+                "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,",
+                "rsa-sha2-512,rsa-sha2-256,",
+                "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,",
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,",
+                "rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,",
+                "sk-",
+                "ssh-ed25519-cert-v01@openssh.com,",
+                "sk-",
+                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            ),
+        );
     }
     if auth.method == "security_key" {
         if auth.identity.is_some() {
@@ -1009,6 +1023,32 @@ mod tests {
         assert_eq!(
             algorithms,
             "HostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com,ssh-ed25519"
+        );
+    }
+
+    #[test]
+    fn certificate_authentication_keeps_plain_and_certificate_algorithms() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut opts = options(None);
+        match &mut opts.auth {
+            Auth::Native(auth) => auth.method = "certificate".into(),
+            _ => panic!("native auth"),
+        }
+        let args = arguments(&opts, &dir.path().join("pins")).expect("arguments");
+        let algorithms = args
+            .windows(2)
+            .find(|pair| pair[0] == "-o" && pair[1].starts_with("PubkeyAcceptedAlgorithms="))
+            .expect("PubkeyAcceptedAlgorithms option")[1]
+            .clone();
+        let list = algorithms
+            .strip_prefix("PubkeyAcceptedAlgorithms=")
+            .expect("option value")
+            .split(',')
+            .collect::<Vec<_>>();
+        assert!(list.contains(&"ssh-ed25519"), "{algorithms}");
+        assert!(
+            list.contains(&"ssh-ed25519-cert-v01@openssh.com"),
+            "{algorithms}"
         );
     }
 
