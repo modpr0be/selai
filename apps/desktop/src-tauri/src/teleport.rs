@@ -237,9 +237,15 @@ fn parse_tsh_version(output: &str) -> Option<Version> {
 /// still open for writing. Attempts are bounded so a real `ETXTBSY` becomes an
 /// error instead of a hang.
 fn spawn_with_busy_retry(command: &mut Command) -> std::io::Result<Child> {
+    spawn_with_retry(|| command.spawn())
+}
+
+/// The retry loop behind `spawn_with_busy_retry`. The spawn call is a parameter
+/// so a test can count attempts and return its own error without a real `tsh`.
+fn spawn_with_retry(mut spawn: impl FnMut() -> std::io::Result<Child>) -> std::io::Result<Child> {
     let mut attempt = 1;
     loop {
-        match command.spawn() {
+        match spawn() {
             Ok(child) => return Ok(child),
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -1698,6 +1704,70 @@ mod tests {
         assert!(
             started.elapsed() < VERSION_PROBE_TIMEOUT + Duration::from_secs(1),
             "probe returned after {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn spawn_retry_calls_spawn_three_times_while_the_binary_is_busy() {
+        let calls = std::cell::Cell::new(0);
+        let error = spawn_with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                "binary is busy",
+            ))
+        })
+        .expect_err("every attempt stays busy");
+        assert_eq!(calls.get(), SPAWN_ATTEMPTS);
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+    }
+
+    #[test]
+    fn spawn_retry_returns_the_busy_error_from_the_third_call() {
+        let calls = std::cell::Cell::new(0);
+        let error = spawn_with_retry(|| {
+            let attempt = calls.get() + 1;
+            calls.set(attempt);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                format!("busy attempt {attempt}"),
+            ))
+        })
+        .expect_err("every attempt stays busy");
+        assert_eq!(calls.get(), SPAWN_ATTEMPTS);
+        assert_eq!(error.to_string(), "busy attempt 3");
+    }
+
+    #[test]
+    fn spawn_retry_calls_spawn_once_for_a_non_busy_error() {
+        let calls = std::cell::Cell::new(0);
+        let error = spawn_with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "binary is missing",
+            ))
+        })
+        .expect_err("a non-busy error is not retried");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn spawn_retry_fails_a_missing_binary_without_the_retry_delay() {
+        let dir = TempDir::new().expect("dir");
+        let missing = dir.path().join("missing-tsh");
+        let mut command = Command::new(missing);
+        let started = Instant::now();
+
+        let error =
+            spawn_with_busy_retry(&mut command).expect_err("a missing binary must fail at once");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            started.elapsed() < SPAWN_RETRY_DELAY,
+            "a missing binary waited for the busy retry: {:?}",
             started.elapsed()
         );
     }

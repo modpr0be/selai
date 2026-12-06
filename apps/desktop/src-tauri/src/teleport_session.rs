@@ -928,9 +928,18 @@ async fn run_capture(
 /// still open for writing. Attempts are bounded so a real `ETXTBSY` becomes an
 /// error instead of a hang.
 async fn spawn_with_busy_retry(command: &mut Command) -> std::io::Result<tokio::process::Child> {
+    spawn_with_retry(|| command.spawn()).await
+}
+
+/// The retry loop behind `spawn_with_busy_retry`. The spawn call is a parameter
+/// so a test can count attempts and return its own error without a real `tsh`.
+async fn spawn_with_retry<F>(mut spawn: F) -> std::io::Result<tokio::process::Child>
+where
+    F: FnMut() -> std::io::Result<tokio::process::Child>,
+{
     let mut attempt = 1;
     loop {
-        match command.spawn() {
+        match spawn() {
             Ok(child) => return Ok(child),
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy
@@ -1433,10 +1442,20 @@ pub(crate) async fn require_active_session(
     binary: &Path,
     cluster: &str,
 ) -> Result<(), CommandError> {
+    require_active_session_with_timeout(binary, cluster, STATUS_TIMEOUT).await
+}
+
+/// `require_active_session` with the status timeout as a parameter, so a test
+/// can reach the timeout branch without waiting for the production 10 seconds.
+async fn require_active_session_with_timeout(
+    binary: &Path,
+    cluster: &str,
+    status_timeout: Duration,
+) -> Result<(), CommandError> {
     let captured = run_capture(
         binary,
         &["status", "--format=json", "--client"],
-        STATUS_TIMEOUT,
+        status_timeout,
     )
     .await
     .map_err(|_| invalid(SESSION_EXPIRED_MESSAGE))?;
@@ -2008,6 +2027,55 @@ exit 1"#;
         );
     }
 
+    #[tokio::test]
+    async fn async_spawn_retry_calls_spawn_three_times_while_the_binary_is_busy() {
+        let calls = std::cell::Cell::new(0);
+        let error = spawn_with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                "binary is busy",
+            ))
+        })
+        .await
+        .expect_err("every attempt stays busy");
+        assert_eq!(calls.get(), SPAWN_ATTEMPTS);
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
+    }
+
+    #[tokio::test]
+    async fn async_spawn_retry_returns_the_busy_error_from_the_third_call() {
+        let calls = std::cell::Cell::new(0);
+        let error = spawn_with_retry(|| {
+            let attempt = calls.get() + 1;
+            calls.set(attempt);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ExecutableFileBusy,
+                format!("busy attempt {attempt}"),
+            ))
+        })
+        .await
+        .expect_err("every attempt stays busy");
+        assert_eq!(calls.get(), SPAWN_ATTEMPTS);
+        assert_eq!(error.to_string(), "busy attempt 3");
+    }
+
+    #[tokio::test]
+    async fn async_spawn_retry_calls_spawn_once_for_a_non_busy_error() {
+        let calls = std::cell::Cell::new(0);
+        let error = spawn_with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "binary is missing",
+            ))
+        })
+        .await
+        .expect_err("a non-busy error is not retried");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn details_redaction_removes_tokens_codes_passwords_and_urls() {
         let raw = "$ tsh login --browser=none\n\
@@ -2177,6 +2245,34 @@ exit 1"#;
             .expect_err("a tsh that cannot start cannot prove a live session");
 
         assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn status_timeout_maps_to_an_expired_session() {
+        let directory = TempDir::new().expect("temp dir");
+        // The script answers with a live session if the sleep finishes, so an
+        // ignored timeout would turn this test into a successful status check.
+        let json = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
+        let body = format!(
+            "if [ \"$1\" = \"status\" ]; then\n  sleep 1 >/dev/null 2>&1\n  printf '%s' '{json}'\n  exit 0\nfi\nexit 1"
+        );
+        let binary = write_script(directory.path(), &body);
+        let started = std::time::Instant::now();
+
+        let error = require_active_session_with_timeout(
+            &binary,
+            "teleport.example.com",
+            Duration::from_millis(100),
+        )
+        .await
+        .expect_err("a hanging tsh status cannot prove a live session");
+
+        assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the timeout branch took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
