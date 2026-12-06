@@ -221,6 +221,7 @@ struct Inner {
     error: Option<String>,
     details: String,
     login: Option<CancellationToken>,
+    logging_out: bool,
 }
 
 impl Default for Inner {
@@ -234,6 +235,7 @@ impl Default for Inner {
             error: None,
             details: String::new(),
             login: None,
+            logging_out: false,
         }
     }
 }
@@ -248,6 +250,7 @@ pub struct TeleportSessionService {
 struct Watcher {
     drain: CancellationToken,
     active: Arc<AtomicBool>,
+    binary: Arc<StdMutex<PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -294,27 +297,38 @@ impl TeleportSessionService {
     /// One watcher per unlock generation. It never holds a lease or the vault
     /// mutex; the vault lock path only cancels the token. A token from the
     /// previous unlock is already cancelled, so a new unlock replaces that
-    /// watcher instead of being skipped.
+    /// watcher instead of being skipped. Within one unlock, a later prepare
+    /// replaces the binary that the watcher will log out with.
     fn watch_lock(&self, drain: CancellationToken, binary: PathBuf) {
         let mut watcher = self
             .watcher
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if watcher.as_ref().is_some_and(|current| {
-            current.active.load(Ordering::SeqCst) && !current.drain.is_cancelled()
-        }) {
-            return;
+        if let Some(current) = watcher.as_mut() {
+            if current.active.load(Ordering::SeqCst) && !current.drain.is_cancelled() {
+                *current
+                    .binary
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = binary;
+                return;
+            }
         }
         let active = Arc::new(AtomicBool::new(true));
+        let stored_binary = Arc::new(StdMutex::new(binary));
         *watcher = Some(Watcher {
             drain: drain.clone(),
             active: active.clone(),
+            binary: stored_binary.clone(),
         });
         drop(watcher);
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
             drain.cancelled().await;
             active.store(false, Ordering::SeqCst);
+            let binary = stored_binary
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let _ = service.logout(&binary).await;
         });
     }
@@ -440,13 +454,13 @@ impl TeleportSessionService {
                     };
                     let text = String::from_utf8_lossy(&event.bytes);
                     self.append_details(&text);
-                    feed_pending(pending, &text);
+                    let prompt = feed_pending(pending, &text);
                     url_buffer.push_str(&text);
                     cap_chars(&mut url_buffer, MAX_PENDING_CHARS);
                     if let Some(url) = extract_terminated_url(&url_buffer) {
                         self.set_verification_url_if(generation, url);
                     }
-                    if let Some((kind, prompt)) = take_prompt(pending) {
+                    if let Some((kind, prompt)) = prompt {
                         // The prompt text was already copied into the details view.
                         pending.clear();
                         self.set_prompt_if(generation, kind, prompt, &answer_tx);
@@ -499,10 +513,20 @@ impl TeleportSessionService {
     }
 
     async fn status(&self, binary: &Path) -> TeleportSessionView {
-        if self.login_in_flight() {
+        // Read the busy flag and the generation under one lock: a logout that
+        // starts after this point bumps the generation and invalidates the
+        // result, and one that started before makes the poll a no-op.
+        let generation = {
+            let inner = self.lock_inner();
+            if inner.login.is_some() || inner.logging_out {
+                None
+            } else {
+                Some(inner.generation)
+            }
+        };
+        let Some(generation) = generation else {
             return self.snapshot();
-        }
-        let generation = self.generation();
+        };
         match run_capture(
             binary,
             &["status", "--format=json", "--client"],
@@ -524,6 +548,7 @@ impl TeleportSessionService {
     async fn logout(&self, binary: &Path) -> TeleportSessionView {
         let generation = {
             let mut inner = self.lock_inner();
+            inner.logging_out = true;
             inner.generation = inner.generation.wrapping_add(1);
             if let Some(login) = &inner.login {
                 login.cancel();
@@ -554,6 +579,7 @@ impl TeleportSessionService {
             }
             Err(err) => self.fail_if(generation, err.message),
         }
+        self.lock_inner().logging_out = false;
         self.snapshot()
     }
 
@@ -586,10 +612,6 @@ impl TeleportSessionService {
             .send(answer)
             .map_err(|_| invalid("The Teleport login is no longer running."))?;
         Ok(self.snapshot())
-    }
-
-    fn login_in_flight(&self) -> bool {
-        self.lock_inner().login.is_some()
     }
 
     fn generation(&self) -> u64 {
@@ -828,13 +850,23 @@ fn tsh_command(binary: &Path) -> Command {
 }
 
 /// Keeps the unfinished tail of one stream so a prompt split across reads is
-/// still recognised, and drops complete lines.
-fn feed_pending(pending: &mut String, text: &str) {
+/// still recognised. Complete lines are classified before they are dropped: a
+/// prompt can arrive with its newline and would otherwise never reach the UI.
+fn feed_pending(pending: &mut String, text: &str) -> Option<(&'static str, String)> {
     pending.push_str(text);
+    cap_chars(pending, MAX_PENDING_CHARS);
+    let mut found = None;
     while let Some(position) = pending.find('\n') {
+        let line = pending[..position].to_owned();
+        if let Some(prompt) = take_prompt(&line) {
+            found = Some(prompt);
+        }
         pending.drain(..=position);
     }
-    cap_chars(pending, MAX_PENDING_CHARS);
+    if let Some(prompt) = take_prompt(pending) {
+        found = Some(prompt);
+    }
+    found
 }
 
 /// Returns the last prompt-like tail and classifies it. A prompt normally has
@@ -1301,6 +1333,50 @@ fi
     }
 
     #[tokio::test]
+    async fn a_prompt_line_that_arrives_complete_is_classified_and_answered() {
+        let directory = TempDir::new().expect("temp dir");
+        let json = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
+        let body = format!(
+            r#"if [ "$1" = "login" ]; then
+  printf 'Enter password for Teleport user alice:\n'
+  IFS= read -r answer || exit 9
+  expected=$(printf 'aHVudGVyMg==' | base64 -d)
+  [ "$answer" = "$expected" ] || exit 7
+  exit 0
+fi
+{}"#,
+            status_branch(&json)
+        );
+        let binary = write_script(directory.path(), &body);
+        let service = TeleportSessionService::default();
+        let prepared = Prepared {
+            binary,
+            drain: CancellationToken::new(),
+        };
+        let runner = {
+            let service = service.clone();
+            tokio::spawn(async move { service.login(&prepared, params()).await })
+        };
+
+        let mut prompt = None;
+        for _ in 0..200 {
+            if let Some(candidate) = service.snapshot().prompt {
+                prompt = Some(candidate);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let prompt = prompt.expect("complete password prompt line");
+        assert_eq!(prompt.kind, "password");
+        service
+            .answer(&prompt.id, Zeroizing::new("hunter2".into()))
+            .expect("answer accepted");
+        let view = runner.await.expect("login task");
+        assert_eq!(view.state, "active");
+        assert!(view.error.is_none());
+    }
+
+    #[tokio::test]
     async fn malformed_status_json_yields_no_active_session() {
         let directory = TempDir::new().expect("temp dir");
         let binary = write_script(
@@ -1427,6 +1503,138 @@ fi
     }
 
     #[tokio::test]
+    async fn a_later_prepare_refreshes_the_binary_used_at_lock() {
+        let first_dir = TempDir::new().expect("first dir");
+        let second_dir = TempDir::new().expect("second dir");
+        let first_calls = first_dir.path().join("calls");
+        let second_calls = second_dir.path().join("calls");
+        let first = write_script(
+            first_dir.path(),
+            &format!(
+                "echo \"$1\" >> {}\nif [ \"$1\" = \"logout\" ]; then\n  exit 0\nfi\nexit 1",
+                shell_quote(&first_calls)
+            ),
+        );
+        let second = write_script(
+            second_dir.path(),
+            &format!(
+                "echo \"$1\" >> {}\nif [ \"$1\" = \"logout\" ]; then\n  exit 0\nfi\nexit 1",
+                shell_quote(&second_calls)
+            ),
+        );
+        let services = Services::in_memory(Arc::new(MemoryStore::new())).expect("services");
+        let data = TempDir::new().expect("data dir");
+        let teleport = TeleportService::new(data.path().to_path_buf());
+        let now = crate::service::now_ms();
+        {
+            let mut db = services.lock_db_pub().expect("db");
+            db.set_setting("teleport.enabled", &serde_json::json!(true), now)
+                .expect("enable teleport");
+            db.set_setting(
+                "teleport.binaryPath",
+                &serde_json::json!(first.display().to_string()),
+                now,
+            )
+            .expect("save first path");
+        }
+        let service = TeleportSessionService::default();
+        service
+            .prepare(&services, &teleport)
+            .expect("first prepare");
+        {
+            let mut db = services.lock_db_pub().expect("db");
+            db.set_setting(
+                "teleport.binaryPath",
+                &serde_json::json!(second.display().to_string()),
+                now,
+            )
+            .expect("save second path");
+        }
+        service
+            .prepare(&services, &teleport)
+            .expect("second prepare");
+
+        services.agent.drain.cancel();
+
+        for _ in 0..300 {
+            if fs::read_to_string(&second_calls)
+                .map(|contents| contents.contains("logout"))
+                .unwrap_or(false)
+            {
+                assert!(
+                    !fs::read_to_string(&first_calls)
+                        .map(|contents| contents.contains("logout"))
+                        .unwrap_or(false),
+                    "the first binary must not run the lock logout"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("tsh logout did not use the binary from the later prepare");
+    }
+
+    #[tokio::test]
+    async fn a_second_unlock_and_lock_still_runs_tsh_logout() {
+        let directory = TempDir::new().expect("temp dir");
+        let calls = directory.path().join("calls");
+        let body = format!(
+            "echo \"$1\" >> {}\nif [ \"$1\" = \"logout\" ]; then\n  exit 0\nfi\nexit 1",
+            shell_quote(&calls)
+        );
+        let binary = write_script(directory.path(), &body);
+        let vault_dir = TempDir::new().expect("vault dir");
+        let manager = crate::vault_service::VaultManager::new(vault_dir.path().to_path_buf())
+            .expect("vault manager");
+        let phrase = || Zeroizing::new("forest river orange telescope".into());
+        manager
+            .initialize(phrase(), &MemoryStore::new())
+            .expect("initialize vault");
+        {
+            let services = manager.services().expect("services");
+            let mut db = services.lock_db_pub().expect("db");
+            db.set_setting("teleport.enabled", &serde_json::json!(true), 1)
+                .expect("enable teleport");
+            db.set_setting(
+                "teleport.binaryPath",
+                &serde_json::json!(binary.display().to_string()),
+                1,
+            )
+            .expect("save tsh path");
+        }
+        let service = TeleportSessionService::default();
+        let teleport = TeleportService::new(directory.path().to_path_buf());
+        {
+            let service = service.clone();
+            let teleport = teleport.clone();
+            manager
+                .watch_unlock(Arc::new(move |services| service.arm(&services, &teleport)))
+                .expect("watch unlock");
+        }
+
+        manager
+            .clone()
+            .lock(true)
+            .await
+            .expect("lock before the first unlock");
+        for _ in 0..2 {
+            manager.clone().unlock(phrase()).expect("unlock");
+            manager.clone().lock(true).await.expect("lock");
+        }
+
+        for _ in 0..300 {
+            let logouts = fs::read_to_string(&calls)
+                .map(|contents| contents.lines().filter(|line| *line == "logout").count())
+                .unwrap_or(0);
+            if logouts >= 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the second lock did not run tsh logout");
+    }
+
+    #[tokio::test]
     async fn disabled_toggle_makes_no_process_call() {
         let directory = TempDir::new().expect("temp dir");
         let calls = directory.path().join("calls");
@@ -1543,6 +1751,22 @@ fi
         assert!(take_prompt("all done").is_none());
     }
 
+    #[test]
+    fn classifies_a_complete_prompt_line_before_dropping_it() {
+        let mut pending = String::new();
+        let found = feed_pending(&mut pending, "Enter password for Teleport user alice:\n");
+        assert_eq!(found.map(|(kind, _)| kind), Some("password"));
+        assert!(pending.is_empty());
+
+        let mut split = String::new();
+        assert!(feed_pending(&mut split, "Enter pass").is_none());
+        assert_eq!(
+            feed_pending(&mut split, "word:\n").map(|(kind, _)| kind),
+            Some("password")
+        );
+        assert!(split.is_empty());
+    }
+
     #[tokio::test]
     async fn logout_during_login_does_not_restore_an_active_session() {
         let directory = TempDir::new().expect("temp dir");
@@ -1575,6 +1799,52 @@ fi
         assert!(finished.prompt.is_none());
         assert!(finished.active.is_none());
         assert_eq!(service.snapshot().state, "idle");
+    }
+
+    #[tokio::test]
+    async fn a_status_poll_during_logout_does_not_restore_the_session() {
+        let directory = TempDir::new().expect("temp dir");
+        let marker = directory.path().join("logout-started");
+        let json = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
+        let body = format!(
+            "if [ \"$1\" = \"status\" ]; then\n  sleep 0.8\n  printf '%s' '{json}'\n  exit 0\nfi\nif [ \"$1\" = \"logout\" ]; then\n  : > {}\n  sleep 0.5\n  exit 0\nfi\nexit 1",
+            shell_quote(&marker)
+        );
+        let binary = write_script(directory.path(), &body);
+        let service = TeleportSessionService::default();
+        let active = parse_status(&json).expect("active session");
+        let generation = service.generation();
+        service.apply_status_if(generation, Some(active));
+        assert_eq!(service.snapshot().state, "active");
+
+        let logout = {
+            let service = service.clone();
+            let binary = binary.clone();
+            tokio::spawn(async move { service.logout(&binary).await })
+        };
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let started = std::time::Instant::now();
+        let polled = service.status(&binary).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "the status poll must be skipped while logout is busy"
+        );
+        assert!(
+            polled.active.is_some(),
+            "the poll sees the pre-logout state"
+        );
+        let logged_out = logout.await.expect("logout task");
+        assert_eq!(logged_out.state, "idle");
+        assert!(logged_out.active.is_none());
+        let final_state = service.snapshot();
+        assert_eq!(final_state.state, "idle");
+        assert!(final_state.active.is_none());
     }
 
     #[tokio::test]

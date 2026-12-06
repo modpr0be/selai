@@ -26,6 +26,7 @@ async fn session(sshd: &Sshd) -> Session {
         pinned: vec![PinnedHostKey::from_openssh_line(&m.host_pub).expect("pin")],
         connect_timeout: LIMIT,
         keepalive: None,
+        teleport: None,
     })
     .await
     .expect("connect")

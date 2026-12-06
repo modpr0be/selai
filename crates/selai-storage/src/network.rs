@@ -18,6 +18,32 @@ impl Database {
             )
             .optional()?)
     }
+    /// Kind of the profile an assignment points at, or `None` when the row is gone.
+    pub fn network_profile_kind(&self, id: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .conn()
+            .query_row("SELECT kind FROM network_profiles WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+    pub fn teleport_profiles(&self) -> Result<Vec<String>, StorageError> {
+        self.network_profiles("teleport")
+    }
+    pub fn teleport_profile(&self, id: &str) -> Result<Option<String>, StorageError> {
+        self.network_profile(id, "teleport")
+    }
+    pub fn save_teleport_profile(
+        &self,
+        id: &str,
+        json: &str,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.save_network_profile(id, "teleport", json, now)
+    }
+    pub fn delete_teleport_profile(&self, id: &str) -> Result<(), StorageError> {
+        self.delete_network_profile(id, "teleport")
+    }
     pub fn save_network_profile(
         &self,
         id: &str,

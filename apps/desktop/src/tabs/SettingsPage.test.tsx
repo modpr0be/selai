@@ -181,15 +181,15 @@ describe('SettingsPage', () => {
       .mockResolvedValueOnce(updateAvailable)
       .mockResolvedValueOnce(failed);
     vi.spyOn(ipc, 'teleportInstall').mockRejectedValue({
-      code: 'TELEPORT_INSTALL_FAILED',
-      message: 'The Teleport checksum did not match; the installed binary was not changed.',
+      code: 'INTERNAL',
+      message: 'The Teleport checksum did not match and the installed binary was not changed; try the install again.',
     });
     render(<SettingsPage />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Update Teleport' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'TELEPORT_INSTALL_FAILED: The Teleport checksum did not match; the installed binary was not changed.',
+      'INTERNAL: The Teleport checksum did not match and the installed binary was not changed; try the install again.',
     );
     const details = document.querySelector('details');
     expect(details).not.toBeNull();
@@ -256,6 +256,26 @@ describe('SettingsPage', () => {
     }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open sign-in page' }));
     await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+  });
+
+  it('shows the one-sentence error when a Teleport login fails', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    const message = 'tsh login failed; open the technical details for the last output.';
+    vi.spyOn(ipc, 'teleportSessionLogin').mockRejectedValue({
+      code: 'INTERNAL',
+      message,
+    });
+    render(<SettingsPage />);
+
+    fireEvent.change(await screen.findByLabelText('Teleport proxy'), {
+      target: { value: 'teleport.example.com:443' },
+    });
+    fireEvent.change(screen.getByLabelText('Teleport username'), { target: { value: 'alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toBeVisible();
+    expect(alert).toHaveTextContent(`INTERNAL: ${message}`);
   });
 
   it('submits one prompt answer and does not render it again', async () => {

@@ -344,6 +344,7 @@ impl VaultManager {
         services.terminal_registry = self.terminals.clone();
         services.network = self.network.clone();
         services.export_dir = Some(self.dir.join("exports"));
+        services.teleport_dir = Some(self.dir.clone());
         services.vault_managed = true;
         let weak = Arc::downgrade(self);
         services.document_sealer = Some(Arc::new(move |bytes| {

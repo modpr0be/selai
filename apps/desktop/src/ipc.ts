@@ -285,6 +285,38 @@ export function hostSave(input: HostInput): Promise<HostView> {
   return invoke<HostView>('host_save', { input });
 }
 
+/** Non-secret Teleport route metadata; the tsh session stays in ~/.tsh. */
+export interface TeleportProfile {
+  id: string;
+  proxy: string;
+  cluster: string;
+  user: string;
+}
+
+export interface TeleportProfileInput {
+  id?: string;
+  proxy: string;
+  cluster: string;
+  user: string;
+}
+
+export function teleportProfileList(): Promise<TeleportProfile[]> {
+  return invoke<TeleportProfile[]>('teleport_profile_list');
+}
+
+export function teleportProfileSave(input: TeleportProfileInput): Promise<TeleportProfile> {
+  return invoke<TeleportProfile>('teleport_profile_save', { input });
+}
+
+export function teleportProfileDelete(id: string): Promise<void> {
+  return invoke<void>('teleport_profile_delete', { id });
+}
+
+/** Assigns a Teleport profile to a host, or clears it with null. */
+export function teleportProfileAssign(hostId: string, profileId: string | null): Promise<HostView> {
+  return invoke<HostView>('teleport_profile_assign', { hostId, profileId });
+}
+
 /** Moves only the group membership; the backend preserves credentials and settings. */
 export function hostMoveGroup(id: string, groupId: string | null, expectedUpdatedAtMs: number): Promise<HostView> {
   return invoke<HostView>('host_move_group', { id, groupId, expectedUpdatedAtMs });

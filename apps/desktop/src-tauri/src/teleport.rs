@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::{Manager, State};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::{dto::CommandError, service::Services, AppState};
 
@@ -33,6 +34,9 @@ const ENABLED_KEY: &str = "teleport.enabled";
 const UPDATE_MODE_KEY: &str = "teleport.updateMode";
 const CUSTOM_PATH_KEY: &str = "teleport.binaryPath";
 const MAX_RELEASES_BYTES: usize = 2 * 1024 * 1024;
+const RELEASES_PER_PAGE: usize = 100;
+/// A page of prereleases must not hide the latest stable release.
+const MAX_RELEASE_PAGES: usize = 5;
 const MAX_CHECKSUM_BYTES: usize = 8 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 300 * 1024 * 1024;
 const MAX_DETAILS_CHARS: usize = 8 * 1024;
@@ -142,7 +146,7 @@ fn detect_platform(os: &str, arch: &str) -> PlatformSupport {
         _ => return PlatformSupport::Unsupported {
             label: format!("{os}/{arch}"),
             message:
-                "This computer's operating system is not supported by the official Teleport client."
+                "This computer's operating system is not supported by the official Teleport client; install tsh manually and set its path."
                     .into(),
         },
     };
@@ -153,7 +157,7 @@ fn detect_platform(os: &str, arch: &str) -> PlatformSupport {
             _ => return PlatformSupport::Unsupported {
                 label: format!("{os}/{arch}"),
                 message:
-                    "This computer's architecture is not supported by the official Teleport client."
+                    "This computer's architecture is not supported by the official Teleport client; install tsh manually and set its path."
                         .into(),
             },
         };
@@ -278,19 +282,21 @@ fn parse_version_token(raw: &str) -> Option<Version> {
 fn validate_custom_path(raw: &str) -> Result<PathBuf, CommandError> {
     if raw.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
         return Err(invalid(
-            "The custom tsh path contains an invalid character.",
+            "The custom tsh path contains an invalid character; remove the line break and save the path again.",
         ));
     }
     let path = Path::new(raw.trim());
     if path.as_os_str().is_empty() || !path.is_absolute() {
-        return Err(invalid("The custom tsh path must be absolute."));
+        return Err(invalid(
+            "The custom tsh path must be absolute; enter a full path such as /usr/local/bin/tsh.",
+        ));
     }
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
     {
         return Err(invalid(
-            "The custom tsh path must not contain parent directory segments.",
+            "The custom tsh path must not contain parent directory segments; enter a path without '..'.",
         ));
     }
     Ok(path.to_path_buf())
@@ -450,7 +456,9 @@ fn validate_archive_members(entries: &[String]) -> Result<(), CommandError> {
                 .get(1)
                 .is_some_and(|colon| *colon == b':' && name.as_bytes()[0].is_ascii_alphabetic());
         if absolute || name.split('/').any(|part| part == "..") {
-            return Err(error("The Teleport archive contains an unsafe path."));
+            return Err(error(
+                "The Teleport archive contains an unsafe path; download it again from the official Teleport release page.",
+            ));
         }
     }
     Ok(())
@@ -460,10 +468,42 @@ fn validate_archive_types(listing: &str) -> Result<(), CommandError> {
     for line in listing.lines() {
         match line.chars().next() {
             Some('-' | 'd') | None => {}
-            Some(_) => return Err(error("The Teleport archive contains an unsafe entry type.")),
+            Some(_) => {
+                return Err(error(
+                    "The Teleport archive contains an unsafe entry type; download it again from the official Teleport release page.",
+                ))
+            }
         }
     }
     Ok(())
+}
+
+/// Windows PowerShell prints one line per ZIP entry as `<kind>\t<name>`.
+/// `F` and `D` are a regular file and a directory; every other kind (link,
+/// device, and so on) is rejected before `Expand-Archive` runs.
+#[cfg(any(windows, test))]
+fn validate_zip_listing(listing: &str) -> Result<Vec<String>, CommandError> {
+    let mut entries = Vec::new();
+    for line in listing.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let Some((kind, name)) = line.split_once('\t') else {
+            return Err(error(
+                "The Teleport archive could not be inspected; download it again from the official Teleport release page.",
+            ));
+        };
+        match kind {
+            "F" | "D" => entries.push(name.to_owned()),
+            _ => {
+                return Err(error(
+                    "The Teleport archive contains an unsafe entry type; download it again from the official Teleport release page.",
+                ))
+            }
+        }
+    }
+    Ok(entries)
 }
 
 #[cfg(unix)]
@@ -474,9 +514,15 @@ fn validate_archive(archive: &Path) -> Result<Vec<String>, CommandError> {
         .arg("-tvzf")
         .arg(archive)
         .output()
-        .map_err(|_| error("Could not run the system tar to inspect the Teleport archive."))?;
+        .map_err(|_| {
+            error(
+                "Could not run the system tar to inspect the Teleport archive; install tsh manually and set its path.",
+            )
+        })?;
     if !listing.status.success() {
-        return Err(error("The Teleport archive could not be inspected."));
+        return Err(error(
+            "The Teleport archive could not be inspected; download it again from the official Teleport release page.",
+        ));
     }
     validate_archive_types(&String::from_utf8_lossy(&listing.stdout))?;
     Ok(entries)
@@ -484,10 +530,10 @@ fn validate_archive(archive: &Path) -> Result<Vec<String>, CommandError> {
 
 #[cfg(windows)]
 fn validate_archive(archive: &Path) -> Result<Vec<String>, CommandError> {
+    // archive_members rejects anything that is not a regular file or a
+    // directory before PowerShell expands the ZIP.
     let entries = archive_members(archive)?;
     validate_archive_members(&entries)?;
-    // Windows entries are expanded by PowerShell after this check. Only names
-    // are inspected because System.IO.Compression has no portable type view.
     Ok(entries)
 }
 
@@ -497,9 +543,15 @@ fn archive_members(archive: &Path) -> Result<Vec<String>, CommandError> {
         .arg("-tzf")
         .arg(archive)
         .output()
-        .map_err(|_| error("Could not run the system tar to read the Teleport archive."))?;
+        .map_err(|_| {
+            error(
+                "Could not run the system tar to read the Teleport archive; install tsh manually and set its path.",
+            )
+        })?;
     if !output.status.success() {
-        return Err(error("The Teleport archive could not be read."));
+        return Err(error(
+            "The Teleport archive could not be read; download it again from the official Teleport release page.",
+        ));
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -515,9 +567,15 @@ fn extract_archive(archive: &Path, destination: &Path) -> Result<(), CommandErro
         .arg("-C")
         .arg(destination)
         .status()
-        .map_err(|_| error("Could not run the system tar to extract the Teleport archive."))?;
+        .map_err(|_| {
+            error(
+                "Could not run the system tar to extract the Teleport archive; install tsh manually and set its path.",
+            )
+        })?;
     if !status.success() {
-        return Err(error("The Teleport archive could not be extracted."));
+        return Err(error(
+            "The Teleport archive could not be extracted; download it again from the official Teleport release page.",
+        ));
     }
     Ok(())
 }
@@ -534,9 +592,15 @@ fn run_powershell(script: &str) -> Result<String, CommandError> {
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(0x08000000)
         .output()
-        .map_err(|_| error("Could not run PowerShell to read the Teleport archive."))?;
+        .map_err(|_| {
+            error(
+                "Could not run PowerShell to read the Teleport archive; install tsh manually and set its path.",
+            )
+        })?;
     if !output.status.success() {
-        return Err(error("The Teleport archive could not be read."));
+        return Err(error(
+            "The Teleport archive could not be read; download it again from the official Teleport release page.",
+        ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -546,15 +610,17 @@ fn archive_members(archive: &Path) -> Result<Vec<String>, CommandError> {
     let script = format!(
         "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
          $zip=[System.IO.Compression.ZipFile]::OpenRead({}); \
-         $zip.Entries | ForEach-Object {{ $_.FullName }}; $zip.Dispose()",
+         $zip.Entries | ForEach-Object {{ \
+           $type='F'; \
+           if ($_.FullName.EndsWith('/') -or (($_.ExternalAttributes -band 0x10) -ne 0)) {{ $type='D' }} \
+           else {{ \
+             $mode=($_.ExternalAttributes -shr 16) -band 0xF000; \
+             if (($mode -ne 0) -and ($mode -ne 0x8000)) {{ $type='X' }} \
+           }}; \
+           Write-Output ($type + [char]9 + $_.FullName) }}; $zip.Dispose()",
         powershell_literal(&archive.display().to_string())
     );
-    Ok(run_powershell(&script)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect())
+    validate_zip_listing(&run_powershell(&script)?)
 }
 
 #[cfg(windows)]
@@ -569,13 +635,26 @@ fn extract_archive(archive: &Path, destination: &Path) -> Result<(), CommandErro
 
 // ---- install ----------------------------------------------------------------
 
+/// A validated custom path that exists is the binary Selai runs, even when a
+/// managed copy is also present. A managed install would not replace it.
+fn active_custom_binary(settings: &TeleportSettings) -> Option<PathBuf> {
+    settings
+        .custom_path
+        .as_deref()
+        .and_then(|raw| validate_custom_path(raw).ok())
+        .filter(|path| path.is_file())
+}
+
 fn private_dir(path: &Path) -> Result<(), CommandError> {
-    fs::create_dir_all(path).map_err(|_| error("Could not create the Teleport data folder."))?;
+    fs::create_dir_all(path).map_err(|_| {
+        error("Could not create the Teleport data folder; check that the disk is writable and try again.")
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|_| error("Could not protect the Teleport data folder."))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| {
+            error("Could not protect the Teleport data folder; check the folder permissions and try again.")
+        })?;
     }
     Ok(())
 }
@@ -645,15 +724,20 @@ fn install_archive(
     let temporary = tempfile::Builder::new()
         .prefix(".teleport-install-")
         .tempdir_in(&directory)
-        .map_err(|_| error("Could not create a private Teleport install folder."))?;
+        .map_err(|_| {
+            error(
+                "Could not create a private Teleport install folder; check that the disk is writable and try again.",
+            )
+        })?;
     let archive_path = temporary.path().join(archive_file_name);
-    fs::write(&archive_path, archive)
-        .map_err(|_| error("Could not write the Teleport archive to disk."))?;
+    fs::write(&archive_path, archive).map_err(|_| {
+        error("Could not write the Teleport archive to disk; check that the disk is writable and try again.")
+    })?;
 
     let actual = sha256_hex(archive);
     if !actual.eq_ignore_ascii_case(expected_sha256) {
         return Err(error(
-            "The Teleport checksum did not match; the installed binary was not changed.",
+            "The Teleport checksum did not match and the installed binary was not changed; try the install again.",
         ));
     }
     details.push_str("SHA256 verified.\n");
@@ -664,27 +748,32 @@ fn install_archive(
     if !entries.iter().any(|entry| {
         entry.trim_end_matches('/').trim_start_matches("./") == member.trim_start_matches("./")
     }) {
-        return Err(error("The Teleport archive does not contain tsh."));
+        return Err(error(
+            "The Teleport archive does not contain tsh; use the official Teleport archive for your platform.",
+        ));
     }
 
     extract_archive(&archive_path, temporary.path())?;
     details.push_str(&format!("Extracted {member}.\n"));
     let source = temporary.path().join(&member);
-    let root = temporary
-        .path()
-        .canonicalize()
-        .map_err(|_| error("Could not inspect the Teleport install folder."))?;
-    let source = source
-        .canonicalize()
-        .map_err(|_| error("The Teleport archive did not produce tsh."))?;
+    let root = temporary.path().canonicalize().map_err(|_| {
+        error("Could not inspect the Teleport install folder; try the install again.")
+    })?;
+    let source = source.canonicalize().map_err(|_| {
+        error(
+            "The Teleport archive did not produce tsh; download it again from the official Teleport release page.",
+        )
+    })?;
     if !source.starts_with(&root) {
-        return Err(error("The Teleport archive contains an unsafe path."));
+        return Err(error(
+            "The Teleport archive contains an unsafe path; download it again from the official Teleport release page.",
+        ));
     }
-    let metadata =
-        fs::metadata(&source).map_err(|_| error("Could not inspect the extracted tsh file."))?;
+    let metadata = fs::metadata(&source)
+        .map_err(|_| error("Could not inspect the extracted tsh file; try the install again."))?;
     if !metadata.is_file() {
         return Err(error(
-            "The Teleport archive did not produce a regular tsh file.",
+            "The Teleport archive did not produce a regular tsh file; download it again from the official Teleport release page.",
         ));
     }
 
@@ -697,31 +786,33 @@ fn install_archive(
             .unwrap_or_default()
     ));
     let write_result = (|| -> Result<(), CommandError> {
-        let mut source_file =
-            fs::File::open(&source).map_err(|_| error("Could not read the extracted tsh file."))?;
+        let mut source_file = fs::File::open(&source)
+            .map_err(|_| error("Could not read the extracted tsh file; try the install again."))?;
         let mut staged_file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staged)
-            .map_err(|_| error("Could not create the staged tsh file."))?;
-        std::io::copy(&mut source_file, &mut staged_file)
-            .map_err(|_| error("Could not copy tsh into the Teleport data folder."))?;
+            .map_err(|_| error("Could not create the staged tsh file; try the install again."))?;
+        std::io::copy(&mut source_file, &mut staged_file).map_err(|_| {
+            error("Could not copy tsh into the Teleport data folder; check free disk space and try the install again.")
+        })?;
         staged_file
             .sync_all()
-            .map_err(|_| error("Could not flush the staged tsh file."))?;
+            .map_err(|_| error("Could not flush the staged tsh file; try the install again."))?;
         drop(staged_file);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-                .map_err(|_| error("Could not make the staged tsh file executable."))?;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|_| {
+                error("Could not make the staged tsh file executable; try the install again.")
+            })?;
         }
         replace_with_rollback(
             &directory.join(binary_name()),
             &staged,
             &directory.join(previous_binary_name()),
         )
-        .map_err(|_| error("Could not replace the installed tsh binary."))?;
+        .map_err(|_| error("Could not replace the installed tsh binary; try the install again."))?;
         Ok(())
     })();
     if write_result.is_err() {
@@ -821,16 +912,7 @@ impl TeleportService {
     /// custom path, managed copy, then PATH. A disabled toggle never starts a
     /// process.
     pub(crate) fn resolve_tsh(&self, services: &Services) -> Result<TshResolution, CommandError> {
-        let settings = load_settings(services)?;
-        if !settings.enabled {
-            return Ok(TshResolution::Disabled);
-        }
-        let path_env = std::env::var_os("PATH");
-        Ok(
-            discover_binary(&settings, &self.data_dir, path_env.as_deref())
-                .map(|found| TshResolution::Found(found.path))
-                .unwrap_or(TshResolution::Missing),
-        )
+        resolve_tsh_for(services, &self.data_dir)
     }
 
     fn require_platform(&self) -> Result<Platform, CommandError> {
@@ -946,14 +1028,18 @@ impl TeleportService {
         }
     }
 
-    async fn check(&self, settings: &TeleportSettings) -> Result<TeleportStatus, CommandError> {
+    async fn check(
+        &self,
+        settings: &TeleportSettings,
+        drain: &CancellationToken,
+    ) -> Result<TeleportStatus, CommandError> {
         let _operation = self.operation.lock().await;
         if !settings.enabled {
             return Ok(self.status(settings));
         }
         self.clear_last_error();
         let mut details = String::new();
-        match self.check_inner(settings, &mut details).await {
+        match self.check_inner(settings, drain, &mut details).await {
             Ok(()) => {
                 self.store_details(details);
                 Ok(self.status(settings))
@@ -968,12 +1054,14 @@ impl TeleportService {
     async fn check_inner(
         &self,
         settings: &TeleportSettings,
+        drain: &CancellationToken,
         details: &mut String,
     ) -> Result<(), CommandError> {
         let platform = self.require_platform()?;
-        let releases = self.fetch_releases(details).await?;
-        let latest = select_latest(&releases)
-            .ok_or_else(|| error("Teleport has no published release right now."))?;
+        let releases = self.fetch_releases(drain, details).await?;
+        let latest = select_latest(&releases).ok_or_else(|| {
+            error("Teleport has no published release right now; try again later.")
+        })?;
         details.push_str(&format!(
             "Latest stable Teleport release is {} published {}.\n",
             latest.version,
@@ -1001,8 +1089,14 @@ impl TeleportService {
                     "Installing Teleport {} automatically.\n",
                     candidate.version
                 ));
-                self.install_inner(Some(&candidate.version.to_string()), platform, details)
-                    .await?;
+                self.install_inner(
+                    settings,
+                    Some(&candidate.version.to_string()),
+                    platform,
+                    drain,
+                    details,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -1012,6 +1106,7 @@ impl TeleportService {
         &self,
         settings: &TeleportSettings,
         version: Option<&str>,
+        drain: &CancellationToken,
     ) -> Result<TeleportStatus, CommandError> {
         let _operation = self.operation.lock().await;
         if !settings.enabled {
@@ -1021,7 +1116,8 @@ impl TeleportService {
         let mut details = String::new();
         let result = async {
             let platform = self.require_platform()?;
-            self.install_inner(version, platform, &mut details).await
+            self.install_inner(settings, version, platform, drain, &mut details)
+                .await
         }
         .await;
         match result {
@@ -1038,16 +1134,25 @@ impl TeleportService {
 
     async fn install_inner(
         &self,
+        settings: &TeleportSettings,
         version: Option<&str>,
         platform: Platform,
+        drain: &CancellationToken,
         details: &mut String,
     ) -> Result<PathBuf, CommandError> {
+        if let Some(custom) = active_custom_binary(settings) {
+            return Err(error(format!(
+                "The custom tsh at {} is still in use, so the managed copy was not installed; update it yourself or remove the custom path.",
+                custom.display()
+            )));
+        }
         let version = match version {
             Some(raw) => parse_requested_version(raw)?,
             None => {
-                let releases = self.fetch_releases(details).await?;
-                let latest = select_latest(&releases)
-                    .ok_or_else(|| error("Teleport has no published release right now."))?;
+                let releases = self.fetch_releases(drain, details).await?;
+                let latest = select_latest(&releases).ok_or_else(|| {
+                    error("Teleport has no published release right now; try again later.")
+                })?;
                 self.store_latest(latest.clone());
                 latest.version
             }
@@ -1061,11 +1166,16 @@ impl TeleportService {
         details.push_str(&format!("Downloading {url}.\n"));
         let checksum_url = format!("{url}.sha256");
         let checksum = self
-            .fetch_bytes(&checksum_url, MAX_CHECKSUM_BYTES, details)
+            .fetch_bytes(&checksum_url, MAX_CHECKSUM_BYTES, drain, details)
             .await?;
         let expected = parse_checksum(&String::from_utf8_lossy(&checksum))
-            .ok_or_else(|| error("The Teleport checksum is invalid."))?;
-        let archive = self.fetch_bytes(&url, MAX_ARCHIVE_BYTES, details).await?;
+            .ok_or_else(|| error("The Teleport checksum is invalid; try the install again."))?;
+        let archive = self
+            .fetch_bytes(&url, MAX_ARCHIVE_BYTES, drain, details)
+            .await?;
+        if drain.is_cancelled() {
+            return Err(download_cancelled());
+        }
         let data_dir = self.data_dir.clone();
         let file_name = archive_file_name.clone();
         let staged_version = version.clone();
@@ -1081,7 +1191,7 @@ impl TeleportService {
             )
         })
         .await
-        .map_err(|_| error("The Teleport install worker stopped."))?;
+        .map_err(|_| error("The Teleport install worker stopped; try the install again."))?;
         match staged {
             Ok((path, staged_details)) => {
                 details.push_str(&staged_details);
@@ -1097,42 +1207,72 @@ impl TeleportService {
 
     async fn fetch_releases(
         &self,
+        drain: &CancellationToken,
         details: &mut String,
     ) -> Result<Vec<GithubRelease>, CommandError> {
-        let bytes = self
-            .fetch_bytes(&self.endpoints.releases_api, MAX_RELEASES_BYTES, details)
-            .await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| error("Teleport returned an invalid release list."))
+        let mut releases = Vec::new();
+        for page in 1..=MAX_RELEASE_PAGES {
+            let url = format!(
+                "{}?per_page={RELEASES_PER_PAGE}&page={page}",
+                self.endpoints.releases_api
+            );
+            let bytes = self
+                .fetch_bytes(&url, MAX_RELEASES_BYTES, drain, details)
+                .await?;
+            let page_releases: Vec<GithubRelease> =
+                serde_json::from_slice(&bytes).map_err(|_| {
+                    error("Teleport returned an invalid release list; try again later.")
+                })?;
+            let has_stable = page_releases
+                .iter()
+                .any(|release| release_info(release).is_some());
+            let full_page = page_releases.len() >= RELEASES_PER_PAGE;
+            releases.extend(page_releases);
+            if has_stable || !full_page {
+                break;
+            }
+        }
+        Ok(releases)
     }
 
     async fn fetch_bytes(
         &self,
         url: &str,
         limit: usize,
+        drain: &CancellationToken,
         details: &mut String,
     ) -> Result<Vec<u8>, CommandError> {
-        let mut response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| error("Could not reach the Teleport download server."))?;
+        let request = self.http.get(url).send();
+        let mut response = tokio::select! {
+            biased;
+            _ = drain.cancelled() => return Err(download_cancelled()),
+            response = request => response.map_err(|_| {
+                error("Could not reach the Teleport download server; check your network and try again.")
+            })?,
+        };
         if !response.status().is_success() {
             details.push_str(&format!("GET {url} returned HTTP {}.\n", response.status()));
             return Err(error(format!(
-                "The Teleport download failed with HTTP {}.",
+                "The Teleport download failed with HTTP {}; try again later.",
                 response.status()
             )));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| error("The Teleport download was interrupted."))?
-        {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = drain.cancelled() => return Err(download_cancelled()),
+                chunk = response.chunk() => chunk.map_err(|_| {
+                    error("The Teleport download was interrupted; check your network and try again.")
+                })?,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
             if body.len() + chunk.len() > limit {
-                return Err(error("The Teleport download is too large."));
+                return Err(error(
+                    "The Teleport download is larger than expected; install tsh manually and set its path.",
+                ));
             }
             body.extend_from_slice(&chunk);
         }
@@ -1141,9 +1281,65 @@ impl TeleportService {
     }
 }
 
+fn download_cancelled() -> CommandError {
+    error(
+        "The vault locked and the Teleport download was cancelled; unlock the vault and try again.",
+    )
+}
+
+/// Resolves tsh for a caller that only has the vault's data folder. The
+/// discovery order stays identical to the install card: custom path, managed
+/// copy, then PATH. A disabled toggle never starts a process.
+pub(crate) fn resolve_tsh_for(
+    services: &Services,
+    data_dir: &Path,
+) -> Result<TshResolution, CommandError> {
+    let settings = load_settings(services)?;
+    if !settings.enabled {
+        return Ok(TshResolution::Disabled);
+    }
+    let path_env = std::env::var_os("PATH");
+    Ok(discover_binary(&settings, data_dir, path_env.as_deref())
+        .map(|found| TshResolution::Found(found.path))
+        .unwrap_or(TshResolution::Missing))
+}
+
+/// The known_hosts file of the active `tsh` session. `TELEPORT_HOME` changes
+/// the tsh state folder; without it the client uses `~/.tsh`.
+pub(crate) fn known_hosts_path() -> Result<PathBuf, CommandError> {
+    let root = match std::env::var_os("TELEPORT_HOME").filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home_dir()
+            .ok_or_else(|| invalid("The home folder is not set; sign in to Teleport again."))?
+            .join(".tsh"),
+    };
+    Ok(root.join("known_hosts"))
+}
+
+#[cfg(windows)]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            let mut home = PathBuf::from(drive);
+            home.push(path);
+            Some(home)
+        })
+}
+
+#[cfg(not(windows))]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 fn parse_requested_version(raw: &str) -> Result<Version, CommandError> {
     Version::parse(raw.trim().trim_start_matches('v'))
-        .map_err(|_| invalid("The Teleport version must look like 17.1.0."))
+        .map_err(|_| invalid("Enter the Teleport version in a form like 17.1.0."))
 }
 
 fn truncated_details(mut details: String) -> Option<String> {
@@ -1208,7 +1404,7 @@ fn save_settings(
     }
     if let Some(mode) = input.update_mode {
         let mode = UpdateMode::parse(&mode)
-            .ok_or_else(|| invalid("The Teleport update mode must be auto or manual."))?;
+            .ok_or_else(|| invalid("Choose the Teleport update mode as auto or manual."))?;
         db.set_setting(UPDATE_MODE_KEY, &json!(mode.as_str()), now)
             .map_err(|_| storage("write"))?;
     }
@@ -1228,7 +1424,7 @@ fn save_settings(
 fn storage(action: &str) -> CommandError {
     CommandError::new(
         ErrorCode::StorageIo,
-        format!("Could not {action} the Teleport settings."),
+        format!("Could not {action} the Teleport settings; reopen Selai and try again."),
     )
 }
 
@@ -1264,11 +1460,11 @@ pub async fn teleport_check_update(
     state: State<'_, AppState>,
     teleport: State<'_, TeleportService>,
 ) -> Result<TeleportStatus, CommandError> {
-    let settings = {
+    let (settings, drain) = {
         let services = state.services()?;
-        load_settings(&services)?
+        (load_settings(&services)?, services.agent.drain.clone())
     };
-    teleport.check(&settings).await
+    teleport.check(&settings, &drain).await
 }
 
 #[tauri::command]
@@ -1277,11 +1473,13 @@ pub async fn teleport_install(
     teleport: State<'_, TeleportService>,
     version: Option<String>,
 ) -> Result<TeleportStatus, CommandError> {
-    let settings = {
+    let (settings, drain) = {
         let services = state.services()?;
-        load_settings(&services)?
+        (load_settings(&services)?, services.agent.drain.clone())
     };
-    teleport.install(&settings, version.as_deref()).await
+    teleport
+        .install(&settings, version.as_deref(), &drain)
+        .await
 }
 
 /// Runs after startup and then every six hours. A locked vault or a disabled
@@ -1289,16 +1487,22 @@ pub async fn teleport_install(
 pub async fn background_loop(app: tauri::AppHandle) {
     tokio::time::sleep(Duration::from_secs(20)).await;
     loop {
-        let (vault_locked, settings) = {
+        let (vault_locked, settings, drain) = {
             let state = app.state::<AppState>();
             match state.services() {
-                Ok(services) => (false, load_settings(&services).ok()),
-                Err(_) => (true, None),
+                Ok(services) => (
+                    false,
+                    load_settings(&services).ok(),
+                    Some(services.agent.drain.clone()),
+                ),
+                Err(_) => (true, None, None),
             }
         };
         let delay = if let Some(settings) = settings.filter(|settings| settings.enabled) {
             let teleport = app.state::<TeleportService>().inner().clone();
-            let _ = teleport.check(&settings).await;
+            if let Some(drain) = drain {
+                let _ = teleport.check(&settings, &drain).await;
+            }
             BACKGROUND_INTERVAL
         } else if vault_locked {
             // A locked vault is the normal state at startup. Retry soon instead
@@ -1421,7 +1625,14 @@ mod tests {
         );
         match detect_platform("windows", "aarch64") {
             PlatformSupport::Unsupported { message, .. } => {
-                assert!(message.contains("Windows ARM64"))
+                assert!(message.contains("Windows ARM64"));
+                assert!(message.contains("set its path"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match detect_platform("plan9", "x86_64") {
+            PlatformSupport::Unsupported { message, .. } => {
+                assert!(message.contains("install tsh manually and set its path"));
             }
             other => panic!("{other:?}"),
         }
@@ -1482,6 +1693,21 @@ mod tests {
         assert!(validate_custom_path("/tmp/../etc/passwd").is_err());
         assert!(validate_custom_path("/tmp/tsh\n").is_err());
         assert!(validate_custom_path("").is_err());
+    }
+
+    #[test]
+    fn rejects_non_regular_zip_entries_before_expanding_them() {
+        assert!(validate_zip_listing(
+            "F\tteleport-v17.1.0-windows-amd64-bin/tsh.exe\nD\tteleport-v17.1.0-windows-amd64-bin/\n"
+        )
+        .is_ok());
+        for kind in ["L", "X", "dev"] {
+            let error = validate_zip_listing(&format!(
+                "{kind}\tteleport-v17.1.0-windows-amd64-bin/tsh.exe\n"
+            ))
+            .expect_err("non-regular entry");
+            assert!(error.message.contains("unsafe entry type"));
+        }
     }
 
     #[test]
@@ -1634,7 +1860,10 @@ mod tests {
         let dir = TempDir::new().expect("dir");
         let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
         let status = service
-            .check(&settings(false, UpdateMode::Auto))
+            .check(
+                &settings(false, UpdateMode::Auto),
+                &CancellationToken::new(),
+            )
             .await
             .expect("check");
         assert!(!status.enabled);
@@ -1666,16 +1895,147 @@ mod tests {
             .await;
         let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
         let error = service
-            .install(&settings(true, UpdateMode::Manual), Some("17.1.0"))
+            .install(
+                &settings(true, UpdateMode::Manual),
+                Some("17.1.0"),
+                &CancellationToken::new(),
+            )
             .await
             .expect_err("checksum mismatch");
         assert!(error.message.contains("checksum"));
+        assert!(error.message.contains("try the install again"));
         assert!(!error.message.contains('\n'));
         assert_eq!(
             fs::read_to_string(&existing).expect("existing"),
             "old-binary"
         );
         assert!(!dir.path().join("teleport/tsh.previous").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_keeps_the_active_custom_binary_and_skips_the_managed_copy() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().expect("dir");
+        let custom = TempDir::new().expect("custom");
+        let custom_path = write_binary(custom.path(), "#!/bin/sh\necho 'Teleport v17.0.0'\n");
+        let mut config = settings(true, UpdateMode::Manual);
+        config.custom_path = Some(custom_path.display().to_string());
+        let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
+
+        let error = service
+            .install(&config, Some("17.1.0"), &CancellationToken::new())
+            .await
+            .expect_err("custom path stays active");
+        assert!(error.message.contains(&custom_path.display().to_string()));
+        assert!(error.message.contains("still in use"));
+        assert!(error.message.contains("remove the custom path"));
+        assert!(server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty());
+        assert!(!dir.path().join("teleport/tsh").exists());
+        assert!(custom_path.is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_page_of_prereleases_does_not_hide_a_later_stable_release() {
+        use wiremock::matchers::query_param;
+
+        let server = MockServer::start().await;
+        let dir = TempDir::new().expect("dir");
+        let prereleases = (0..RELEASES_PER_PAGE)
+            .map(|index| {
+                json!({
+                    "tag_name": format!("v18.0.0-rc.{index}"),
+                    "draft": false,
+                    "prerelease": true,
+                    "published_at": "2026-11-01T00:00:00Z",
+                })
+            })
+            .collect::<Vec<_>>();
+        Mock::given(method("GET"))
+            .and(path("/releases"))
+            .and(query_param("page", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(prereleases)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/releases"))
+            .and(query_param("page", "2"))
+            .respond_with(releases("2020-01-01T00:00:00Z", "17.1.0"))
+            .mount(&server)
+            .await;
+        let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
+
+        let status = service
+            .check(
+                &settings(true, UpdateMode::Manual),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("check");
+        assert_eq!(status.recommended_version.as_deref(), Some("17.1.0"));
+        let requests = server.received_requests().await.expect("requests");
+        assert!(requests.iter().any(|request| request
+            .url
+            .query()
+            .unwrap_or_default()
+            .contains("page=2")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_drain_aborts_a_stalled_download() {
+        let server = MockServer::start().await;
+        let dir = TempDir::new().expect("dir");
+        let archive = tarball("17.1.0");
+        let checksum = sha256_hex(&archive);
+        Mock::given(method("GET"))
+            .and(path("/teleport-v17.1.0-linux-amd64-bin.tar.gz.sha256"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "{checksum}  teleport-v17.1.0-linux-amd64-bin.tar.gz\n"
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/teleport-v17.1.0-linux-amd64-bin.tar.gz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(30))
+                    .set_body_bytes(archive),
+            )
+            .mount(&server)
+            .await;
+        let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
+        let drain = CancellationToken::new();
+        let config = settings(true, UpdateMode::Manual);
+        let download = {
+            let service = service.clone();
+            let drain = drain.clone();
+            tokio::spawn(async move { service.install(&config, Some("17.1.0"), &drain).await })
+        };
+        for _ in 0..200 {
+            let requests = server.received_requests().await.expect("requests");
+            if requests
+                .iter()
+                .any(|request| request.url.path().ends_with("bin.tar.gz"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        drain.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), download)
+            .await
+            .expect("install returned after the drain")
+            .expect("join");
+        let error = result.expect_err("download was cancelled");
+        assert!(error.message.contains("cancelled"));
+        assert!(!dir.path().join("teleport/tsh").exists());
     }
 
     #[cfg(unix)]
@@ -1700,7 +2060,11 @@ mod tests {
             .await;
         let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
         let status = service
-            .install(&settings(true, UpdateMode::Manual), Some("17.1.0"))
+            .install(
+                &settings(true, UpdateMode::Manual),
+                Some("17.1.0"),
+                &CancellationToken::new(),
+            )
             .await
             .expect("install");
         assert_eq!(
@@ -1734,7 +2098,10 @@ mod tests {
             .await;
         let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
         let status = service
-            .check(&settings(true, UpdateMode::Manual))
+            .check(
+                &settings(true, UpdateMode::Manual),
+                &CancellationToken::new(),
+            )
             .await
             .expect("check");
         assert_eq!(status.recommended_version.as_deref(), Some("17.1.0"));
@@ -1761,7 +2128,7 @@ mod tests {
             .await;
         let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
         let status = service
-            .check(&settings(true, UpdateMode::Auto))
+            .check(&settings(true, UpdateMode::Auto), &CancellationToken::new())
             .await
             .expect("check");
         assert!(status.update_available);
@@ -1804,7 +2171,7 @@ mod tests {
             .await;
         let service = TeleportService::for_test(dir.path().into(), endpoints(&server), LINUX);
         let status = service
-            .check(&settings(true, UpdateMode::Auto))
+            .check(&settings(true, UpdateMode::Auto), &CancellationToken::new())
             .await
             .expect("check");
         assert_eq!(

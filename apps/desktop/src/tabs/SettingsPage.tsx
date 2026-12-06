@@ -71,6 +71,7 @@ export function SettingsPage() {
   const [teleportSession, setTeleportSession] = useState<TeleportSessionStatus | null>(null);
   const [teleportAnswer, setTeleportAnswer] = useState('');
   const [teleportSessionBusy, setTeleportSessionBusy] = useState(false);
+  const [teleportSessionPolling, setTeleportSessionPolling] = useState(false);
   const [teleportSessionError, setTeleportSessionError] = useState<string | null>(null);
   const teleportReady = Boolean(teleport?.enabled && teleport.binary);
 
@@ -114,7 +115,7 @@ export function SettingsPage() {
   }, [teleportReady]);
 
   useEffect(() => {
-    if (!teleportSessionBusy) return;
+    if (!teleportSessionPolling) return;
     let active = true;
     const timer = window.setInterval(() => {
       teleportSessionStatus().then((value) => {
@@ -127,7 +128,7 @@ export function SettingsPage() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [teleportSessionBusy]);
+  }, [teleportSessionPolling]);
 
   async function saveLimits() {
     setBusy(true);
@@ -204,6 +205,7 @@ export function SettingsPage() {
 
   async function startTeleportLogin() {
     setTeleportSessionBusy(true);
+    setTeleportSessionPolling(true);
     setTeleportSessionError(null);
     try {
       setTeleportSession(await teleportSessionLogin({
@@ -215,6 +217,7 @@ export function SettingsPage() {
       setTeleportSessionError(describeError(err));
     } finally {
       setTeleportSessionBusy(false);
+      setTeleportSessionPolling(false);
     }
   }
 

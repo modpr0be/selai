@@ -11,7 +11,7 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -25,8 +25,8 @@ use selai_domain::{
 };
 use selai_secrets::{SecretKey, SecretStore, SecretValue, SshSecretKind};
 use selai_ssh::{
-    connect_via, probe_host_key_via, Auth, ConnectOptions, Endpoint, ObservedHostKey,
-    PinnedHostKey, Session, Shell, ShellEvent, SshError,
+    connect_via, probe_host_key_teleport, probe_host_key_via, Auth, ConnectOptions, Endpoint,
+    ObservedHostKey, PinnedHostKey, Session, Shell, ShellEvent, SshError,
 };
 use selai_storage::{Database, PinOutcome, PinnedKey, ReconcileReport, StorageError};
 use tokio::sync::mpsc;
@@ -127,6 +127,9 @@ pub struct Services {
     pub(crate) agent: Arc<crate::agent_service::AgentRegistry>,
     /// Where history exports are written. `None` for an in-memory database.
     pub(crate) export_dir: Option<std::path::PathBuf>,
+    /// Data folder that also holds the managed `tsh` install. `None` for an
+    /// in-memory database until a test or caller supplies one.
+    pub(crate) teleport_dir: Option<PathBuf>,
     probes: Mutex<HashMap<HostId, CachedProbe>>,
     pub(crate) terminal_registry: TerminalRegistry,
     pub(crate) document_sealer: Option<DocumentSealer>,
@@ -146,6 +149,7 @@ impl Services {
             .map_err(storage_error)?;
         let mut services = Self::with_database(db, secrets, reconcile)?;
         services.export_dir = crate::history_service::export_dir_for(path);
+        services.teleport_dir = path.parent().map(Path::to_path_buf);
         // A failed retention sweep must not stop the app from opening. It runs again
         // at the next start.
         let _ = services.apply_retention(now_ms());
@@ -181,6 +185,7 @@ impl Services {
             llm: Arc::new(llm),
             agent: Arc::new(crate::agent_service::AgentRegistry::default()),
             export_dir: None,
+            teleport_dir: None,
             probes: Mutex::new(HashMap::new()),
             terminal_registry: TerminalRegistry::default(),
             document_sealer: None,
@@ -241,7 +246,7 @@ impl Services {
                 .into_iter()
                 .map(|host| {
                     let mut view = HostView::from(host);
-                    view.proxy_id = db.host_proxy(&view.id).map_err(storage_error)?;
+                    view.proxy_id = proxy_assignment(&db, &view.id)?;
                     Ok(view)
                 })
                 .collect::<Result<_, CommandError>>()?,
@@ -422,7 +427,7 @@ impl Services {
             .map_err(storage_error)?
             .map(HostView::from)
             .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "host not found"))?;
-        view.proxy_id = db.host_proxy(&view.id).map_err(storage_error)?;
+        view.proxy_id = proxy_assignment(&db, &view.id)?;
         Ok(view)
     }
 
@@ -461,6 +466,18 @@ impl Services {
         };
         let id = previous.as_ref().map_or_else(HostId::new, |p| p.id);
         let auth_changed = previous.as_ref().is_some_and(|p| p.auth != settings.auth);
+        // A host has one assignment row. Editing a host that uses a Teleport
+        // route must not silently replace it with an HTTP/SOCKS proxy.
+        let assigned_kind = if previous.is_some() {
+            self.assigned_profile_kind(&id.to_string())?
+        } else {
+            None
+        };
+        if input.proxy_id.is_some() && assigned_kind.as_deref() == Some("teleport") {
+            return Err(invalid_message(
+                "This host already uses a Teleport profile. Remove the Teleport assignment before choosing an HTTP or SOCKS proxy.",
+            ));
+        }
 
         // 1. Stage secrets in the active store (the vault in production).
         let mut configured = previous.as_ref().is_some_and(|p| p.credential_configured);
@@ -588,9 +605,13 @@ impl Services {
         self.lock_db()?
             .set_credential_configured(id, configured, now)
             .map_err(storage_error)?;
-        self.lock_db()?
-            .set_host_proxy(&id.to_string(), input.proxy_id.as_deref())
-            .map_err(storage_error)?;
+        let keep_teleport =
+            input.proxy_id.is_none() && assigned_kind.as_deref() == Some("teleport");
+        if !keep_teleport {
+            self.lock_db()?
+                .set_host_proxy(&id.to_string(), input.proxy_id.as_deref())
+                .map_err(storage_error)?;
+        }
         self.host_get(&saved.id.to_string())
     }
 
@@ -703,12 +724,14 @@ impl Services {
         self.refuse_local(id)?;
         let (host, pins) = self.active_host_and_pins(id)?;
         let endpoint = Endpoint::new(host.hostname.clone(), host.port);
-        let observed = probe_host_key_via(
-            &endpoint,
-            Duration::from_secs(u64::from(host.connect_timeout_seconds)),
-            self.proxy_for_host(id)?,
-        )
-        .await
+        let timeout = Duration::from_secs(u64::from(host.connect_timeout_seconds));
+        let route = self.teleport_route_for_host(host_id)?;
+        // The first probe must observe the key through the same route the
+        // connection will use, so the trust prompt shows the real Teleport key.
+        let observed = match &route {
+            Some(route) => probe_host_key_teleport(&endpoint, &host.username, timeout, route).await,
+            None => probe_host_key_via(&endpoint, timeout, self.proxy_for_host(id)?).await,
+        }
         .map_err(|e| ssh_error(&e))?;
 
         let (status, pinned_fp) = compare_with_pins(&observed, &pins);
@@ -879,6 +902,7 @@ impl Services {
                 0 => None,
                 s => Some(Duration::from_secs(u64::from(s))),
             },
+            teleport: None,
         };
         let session = match connect_via(options, self.proxy_for_host(id)?).await {
             Ok(session) => session,
@@ -1381,6 +1405,21 @@ fn bounded_dim(value: u32) -> Result<u32, CommandError> {
             ErrorCode::InvalidInput,
             "terminal size is out of range",
         ))
+    }
+}
+
+/// The HTTP/SOCKS proxy id shown to the UI. A Teleport row shares the
+/// assignment table but is not a proxy, so it is hidden here.
+fn proxy_assignment(db: &Database, host_id: &str) -> Result<Option<String>, CommandError> {
+    let Some(profile_id) = db.host_proxy(host_id).map_err(storage_error)? else {
+        return Ok(None);
+    };
+    match db
+        .network_profile_kind(&profile_id)
+        .map_err(storage_error)?
+    {
+        Some(kind) if kind == "teleport" => Ok(None),
+        _ => Ok(Some(profile_id)),
     }
 }
 

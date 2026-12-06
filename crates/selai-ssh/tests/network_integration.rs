@@ -28,6 +28,7 @@ fn opts(server: &Sshd, pinned: bool) -> ConnectOptions {
         },
         connect_timeout: Duration::from_secs(10),
         keepalive: None,
+        teleport: None,
     }
 }
 

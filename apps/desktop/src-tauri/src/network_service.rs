@@ -1,13 +1,13 @@
 //! Saved proxy/tunnel profiles and the lifetime of network operations.
 use crate::{
-    dto::CommandError,
+    dto::{CommandError, HostView},
     service::{now_ms, ssh_error, Services},
 };
 use selai_domain::{ErrorCode, HostId, Hostname};
 use selai_secrets::{SecretKey, SecretValue};
 use selai_ssh::{
     ConnectOptions, Endpoint, ForwardCounters, ForwardSpec, Forwarder, ProxyKind, ProxyOptions,
-    Session,
+    Session, TeleportRoute,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,6 +66,24 @@ pub struct ProxyInput {
     pub password: Option<String>,
     #[serde(default)]
     pub clear_password: bool,
+}
+/// Non-secret Teleport profile metadata. The `tsh` session itself lives in
+/// `~/.tsh`; Selai stores only where the route points.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeleportProfileView {
+    pub id: String,
+    pub proxy: String,
+    pub cluster: String,
+    pub user: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeleportProfileInput {
+    pub id: Option<String>,
+    pub proxy: String,
+    pub cluster: String,
+    pub user: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -213,11 +231,136 @@ impl Services {
         drop(db);
         self.secrets.delete(&key).map_err(failed)
     }
+    pub fn teleport_profile_list(&self) -> Result<Vec<TeleportProfileView>, CommandError> {
+        self.lock_db_pub()?
+            .teleport_profiles()
+            .map_err(failed)?
+            .iter()
+            .map(|json| serde_json::from_str(json).map_err(failed))
+            .collect()
+    }
+    pub fn teleport_profile_save(
+        &self,
+        input: TeleportProfileInput,
+    ) -> Result<TeleportProfileView, CommandError> {
+        // Validate every value that later becomes an argument or a
+        // ProxyCommand token before it reaches storage.
+        let proxy =
+            TeleportRoute::validate_proxy(&input.proxy).map_err(|e| invalid(e.to_string()))?;
+        let cluster =
+            TeleportRoute::validate_cluster(&input.cluster).map_err(|e| invalid(e.to_string()))?;
+        let user = TeleportRoute::validate_user(&input.user).map_err(|e| invalid(e.to_string()))?;
+        let id = input
+            .id
+            .as_deref()
+            .map(parse_id)
+            .transpose()?
+            .unwrap_or_else(HostId::new);
+        if let Some(kind) = self
+            .lock_db_pub()?
+            .network_profile_kind(&id.to_string())
+            .map_err(failed)?
+        {
+            if kind != "teleport" {
+                return Err(invalid(
+                    "This ID belongs to another network profile. Save a new Teleport profile instead.",
+                ));
+            }
+        }
+        let view = TeleportProfileView {
+            id: id.to_string(),
+            proxy,
+            cluster,
+            user,
+        };
+        self.lock_db_pub()?
+            .save_teleport_profile(
+                &view.id,
+                &serde_json::to_string(&view).map_err(failed)?,
+                now_ms(),
+            )
+            .map_err(failed)?;
+        Ok(view)
+    }
+    pub fn teleport_profile_delete(&self, id: &str) -> Result<(), CommandError> {
+        parse_id(id)?;
+        let db = self.lock_db_pub()?;
+        if db.proxy_usage_count(id).map_err(failed)? > 0 {
+            return Err(invalid(
+                "This Teleport profile is assigned to a host. Remove the assignment before deleting it.",
+            ));
+        }
+        db.delete_teleport_profile(id).map_err(failed)
+    }
+    /// Assigns or clears the host's single network profile row. A Teleport
+    /// profile is not an HTTP proxy, and an HTTP proxy is not a Teleport route,
+    /// so a host with the other kind must be cleared first.
+    pub fn teleport_profile_assign(
+        &self,
+        host_id: &str,
+        profile_id: Option<&str>,
+    ) -> Result<HostView, CommandError> {
+        let id = parse_id(host_id)?;
+        let (host, _) = self.active_host_and_pins(id)?;
+        if host.is_local {
+            return Err(invalid("Choose an SSH server."));
+        }
+        let current = self.assigned_profile_kind(host_id)?;
+        match profile_id {
+            Some(profile_id) => {
+                let profile_id = parse_id(profile_id)?.to_string();
+                self.lock_db_pub()?
+                    .teleport_profile(&profile_id)
+                    .map_err(failed)?
+                    .ok_or_else(|| {
+                        CommandError::new(ErrorCode::NotFound, "Teleport profile not found.")
+                    })?;
+                if current.as_deref() == Some("proxy") {
+                    return Err(invalid(
+                        "This host already uses an HTTP or SOCKS proxy. Remove that assignment before assigning a Teleport profile.",
+                    ));
+                }
+                self.lock_db_pub()?
+                    .set_host_proxy(host_id, Some(&profile_id))
+                    .map_err(failed)?;
+            }
+            None => {
+                if current.as_deref() == Some("teleport") {
+                    self.lock_db_pub()?
+                        .set_host_proxy(host_id, None)
+                        .map_err(failed)?;
+                }
+            }
+        }
+        self.host_get(host_id)
+    }
+    /// The kind of the network profile assigned to a host, or `None` when the
+    /// host has no live assignment.
+    pub(crate) fn assigned_profile_kind(
+        &self,
+        host_id: &str,
+    ) -> Result<Option<String>, CommandError> {
+        let db = self.lock_db_pub()?;
+        let Some(profile_id) = db.host_proxy(host_id).map_err(failed)? else {
+            return Ok(None);
+        };
+        db.network_profile_kind(&profile_id).map_err(failed)
+    }
     pub(crate) fn proxy_for_host(&self, id: HostId) -> Result<Option<ProxyOptions>, CommandError> {
         let db = self.lock_db_pub()?;
         let Some(proxy_id) = db.host_proxy(&id.to_string()).map_err(failed)? else {
             return Ok(None);
         };
+        // A Teleport row shares the assignment table but is not an HTTP proxy.
+        // It must not change proxy behaviour for the host.
+        if db
+            .network_profile_kind(&proxy_id)
+            .map_err(failed)?
+            .as_deref()
+            == Some("teleport")
+        {
+            return Ok(None);
+        }
         let json = db
             .network_profile(&proxy_id, "proxy")
             .map_err(failed)?
@@ -239,6 +382,44 @@ impl Services {
             password,
         }))
     }
+    /// Builds the validated route for a host that has an assigned
+    /// `kind='teleport'` profile. The tsh binary uses the same discovery order
+    /// as the session module: custom path, managed copy, then PATH.
+    pub(crate) fn teleport_route_for_host(
+        &self,
+        host_id: &str,
+    ) -> Result<Option<TeleportRoute>, CommandError> {
+        let profile = {
+            let db = self.lock_db_pub()?;
+            let Some(profile_id) = db.host_proxy(host_id).map_err(failed)? else {
+                return Ok(None);
+            };
+            let Some(json) = db.teleport_profile(&profile_id).map_err(failed)? else {
+                return Ok(None);
+            };
+            serde_json::from_str::<TeleportProfileView>(&json).map_err(failed)?
+        };
+        let data_dir = self.teleport_dir.as_deref().ok_or_else(|| {
+            invalid("The Teleport data folder is unavailable. Reopen Selai and try again.")
+        })?;
+        let tsh = match crate::teleport::resolve_tsh_for(self, data_dir)? {
+            crate::teleport::TshResolution::Found(binary) => binary,
+            crate::teleport::TshResolution::Disabled => {
+                return Err(invalid(
+                    "Enable SSH via Teleport before connecting to this host.",
+                ))
+            }
+            crate::teleport::TshResolution::Missing => {
+                return Err(invalid(
+                    "Install the tsh client before connecting to this host.",
+                ))
+            }
+        };
+        let known_hosts = crate::teleport::known_hosts_path()?;
+        TeleportRoute::new(tsh, &profile.proxy, &profile.cluster, known_hosts)
+            .map(Some)
+            .map_err(|e| invalid(e.to_string()))
+    }
     pub(crate) async fn network_connect(
         &self,
         host_id: &str,
@@ -257,6 +438,7 @@ impl Services {
             pinned: pins,
             connect_timeout: Duration::from_secs(host.connect_timeout_seconds.into()),
             keepalive: Some(Duration::from_secs(30)),
+            teleport: None,
         };
         let session = tokio::select! {biased;_=self.agent.drain.cancelled()=>return Err(invalid("The vault is locking.")),result=selai_ssh::connect_via(options,proxy)=>result};
         match session {
@@ -591,5 +773,311 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_err() || result.unwrap() == 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod teleport_profile_tests {
+    use super::*;
+    use crate::dto::HostInput;
+
+    fn host_input() -> HostInput {
+        HostInput {
+            id: None,
+            expected_updated_at_ms: None,
+            label: "Teleport host".into(),
+            group_id: None,
+            proxy_id: None,
+            hostname: "node.cluster.example.com".into(),
+            port: 22,
+            username: "alice".into(),
+            auth_method: "password".into(),
+            private_key_path: None,
+            connect_timeout_seconds: 10,
+            keep_alive_seconds: 30,
+            terminal_type: "xterm-256color".into(),
+            notes: None,
+            password: Some("host-secret".into()),
+            key_passphrase: None,
+        }
+    }
+
+    fn valid_profile() -> TeleportProfileInput {
+        TeleportProfileInput {
+            id: None,
+            proxy: "proxy.example.com:443".into(),
+            cluster: "cluster.example.com".into(),
+            user: "alice".into(),
+        }
+    }
+
+    #[test]
+    fn invalid_values_are_rejected_before_storage() {
+        let services =
+            Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services");
+        let invalid = [
+            TeleportProfileInput {
+                proxy: "proxy.example.com".into(),
+                ..valid_profile()
+            },
+            TeleportProfileInput {
+                proxy: "proxy.example.com:443; id".into(),
+                ..valid_profile()
+            },
+            TeleportProfileInput {
+                cluster: "cluster example".into(),
+                ..valid_profile()
+            },
+            TeleportProfileInput {
+                cluster: "cluster;id".into(),
+                ..valid_profile()
+            },
+            TeleportProfileInput {
+                user: "alice\nroot".into(),
+                ..valid_profile()
+            },
+            TeleportProfileInput {
+                user: "-oProxyCommand=id".into(),
+                ..valid_profile()
+            },
+        ];
+        for input in invalid {
+            assert!(
+                services.teleport_profile_save(input).is_err(),
+                "an invalid Teleport profile reached storage"
+            );
+        }
+        assert!(services.teleport_profile_list().expect("list").is_empty());
+    }
+
+    #[test]
+    fn profiles_round_trip_and_assigned_rows_cannot_be_deleted() {
+        let services =
+            Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services");
+        let first = services
+            .teleport_profile_save(valid_profile())
+            .expect("first");
+        let second = services
+            .teleport_profile_save(TeleportProfileInput {
+                proxy: "proxy2.example.com:443".into(),
+                cluster: "cluster2.example.com".into(),
+                user: "bob".into(),
+                ..valid_profile()
+            })
+            .expect("second");
+        let listed = services.teleport_profile_list().expect("list");
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains(&first) && listed.contains(&second));
+
+        let host = services.host_save(host_input()).expect("host");
+        services
+            .teleport_profile_assign(&host.id, Some(&first.id))
+            .expect("assign");
+        assert!(services.teleport_profile_delete(&first.id).is_err());
+        services
+            .teleport_profile_assign(&host.id, None)
+            .expect("clear");
+        services.teleport_profile_delete(&first.id).expect("delete");
+        assert_eq!(
+            services.teleport_profile_list().expect("list"),
+            vec![second]
+        );
+    }
+
+    #[test]
+    fn a_teleport_row_is_not_an_http_proxy() {
+        let services =
+            Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services");
+        let host = services.host_save(host_input()).expect("host");
+        let profile = services
+            .teleport_profile_save(valid_profile())
+            .expect("profile");
+        let assigned = services
+            .teleport_profile_assign(&host.id, Some(&profile.id))
+            .expect("assign");
+        assert_eq!(assigned.proxy_id, None);
+        assert_eq!(services.host_get(&host.id).expect("get").proxy_id, None);
+        let id = host.id.parse::<HostId>().expect("host id");
+        assert!(services.proxy_for_host(id).expect("proxy lookup").is_none());
+
+        // Editing the host without a proxy keeps the Teleport assignment.
+        let mut edit = host_input();
+        edit.id = Some(host.id.clone());
+        services.host_save(edit).expect("edit host");
+        assert_eq!(
+            services
+                .lock_db_pub()
+                .expect("db")
+                .host_proxy(&host.id)
+                .expect("assignment"),
+            Some(profile.id.clone())
+        );
+
+        // Choosing an HTTP proxy for the same host is a clear conflict.
+        let proxy = services
+            .proxy_save(ProxyInput {
+                id: None,
+                name: "Local gateway".into(),
+                kind: "http".into(),
+                hostname: "127.0.0.1".into(),
+                port: 8080,
+                username: None,
+                password: None,
+                clear_password: false,
+            })
+            .expect("proxy");
+        let mut edit = host_input();
+        edit.id = Some(host.id.clone());
+        edit.proxy_id = Some(proxy.id.clone());
+        let error = services.host_save(edit).expect_err("conflict");
+        assert!(error.message.contains("Teleport profile"));
+
+        // The Teleport row is still there after the refused edit.
+        assert_eq!(
+            services
+                .lock_db_pub()
+                .expect("db")
+                .host_proxy(&host.id)
+                .expect("assignment"),
+            Some(profile.id.clone())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_with_a_teleport_profile_probes_through_tsh_first() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let host_key = russh::keys::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[81; 32]),
+        );
+        let expected = host_key
+            .public_key()
+            .to_openssh()
+            .expect("public key")
+            .split_whitespace()
+            .nth(1)
+            .expect("base64")
+            .to_owned();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let stop = CancellationToken::new();
+        let stopping = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = stopping.cancelled() => break,
+                    accepted = listener.accept() => accepted,
+                };
+                let Ok((socket, _)) = accepted else {
+                    break;
+                };
+                let config = config.clone();
+                tokio::spawn(async move {
+                    struct Handler;
+                    impl russh::server::Handler for Handler {
+                        type Error = russh::Error;
+                    }
+                    let _ = russh::server::run_stream(config, socket, Handler).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let argv = dir.path().join("argv");
+        let managed = dir.path().join("teleport");
+        std::fs::create_dir_all(&managed).expect("teleport dir");
+        let tsh = managed.join("tsh");
+        std::fs::write(
+            &tsh,
+            format!(
+                "#!/bin/bash\nprintf '%s\\n' \"$@\" > '{}'\nexec 3<>/dev/tcp/127.0.0.1/{port}\ncat <&3 &\ncat >&3\nwait\n",
+                argv.display()
+            ),
+        )
+        .expect("fake tsh");
+        std::fs::set_permissions(&tsh, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::write(
+            dir.path().join("known_hosts"),
+            "@cert-authority *.cluster.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\n",
+        )
+        .expect("known_hosts");
+
+        let mut services =
+            Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services");
+        services
+            .lock_db_pub()
+            .expect("db")
+            .set_setting("teleport.enabled", &serde_json::json!(true), now_ms())
+            .expect("enable Teleport");
+        services.teleport_dir = Some(dir.path().to_path_buf());
+
+        let host = services.host_save(host_input()).expect("host");
+        let profile = services
+            .teleport_profile_save(valid_profile())
+            .expect("profile");
+        services
+            .teleport_profile_assign(&host.id, Some(&profile.id))
+            .expect("assign");
+
+        std::env::set_var("TELEPORT_HOME", dir.path());
+        let probe = services.host_probe(&host.id).await;
+        std::env::remove_var("TELEPORT_HOME");
+        let probe = probe.expect("probe through the assigned Teleport route");
+
+        let recorded =
+            std::fs::read_to_string(&argv).expect("fake tsh ran before the probe result");
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "proxy",
+                "ssh",
+                "--cluster=cluster.example.com",
+                "--proxy=proxy.example.com:443",
+                "alice@node.cluster.example.com:22",
+            ]
+        );
+        assert_eq!(probe.observed.public_key_base64, expected);
+        stop.cancel();
+    }
+
+    #[test]
+    fn an_http_proxy_assignment_blocks_a_teleport_assignment() {
+        let services =
+            Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services");
+        let proxy = services
+            .proxy_save(ProxyInput {
+                id: None,
+                name: "Local gateway".into(),
+                kind: "socks5".into(),
+                hostname: "127.0.0.1".into(),
+                port: 1080,
+                username: None,
+                password: None,
+                clear_password: false,
+            })
+            .expect("proxy");
+        let mut input = host_input();
+        input.proxy_id = Some(proxy.id.clone());
+        let host = services.host_save(input).expect("host");
+        let profile = services
+            .teleport_profile_save(valid_profile())
+            .expect("profile");
+        let error = services
+            .teleport_profile_assign(&host.id, Some(&profile.id))
+            .expect_err("conflict");
+        assert!(error.message.contains("HTTP or SOCKS proxy"));
+        assert_eq!(
+            services.host_get(&host.id).expect("get").proxy_id,
+            Some(proxy.id)
+        );
     }
 }

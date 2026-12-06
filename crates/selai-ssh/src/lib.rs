@@ -4,8 +4,8 @@
 //! - [`probe_host_key`] reads the server's host key and never authenticates.
 //! - [`connect`] authenticates only after the server key equals a pinned key.
 //!
-//! Anything else (unknown key, changed key, certificate) is rejected during key
-//! exchange, before a credential is sent.
+//! Anything else (unknown key, changed key, or a certificate outside a Teleport
+//! route) is rejected during key exchange, before a credential is sent.
 
 mod error;
 mod native;
@@ -18,13 +18,17 @@ mod proxy;
 mod session;
 mod shell;
 pub mod sudo;
+mod teleport;
 
 pub use error::SshError;
 pub use exec::{ExecEnd, ExecOutput};
 pub use forward::{ForwardCounters, ForwardSpec, Forwarder};
-pub use host_key::{probe_host_key, probe_host_key_via, ObservedHostKey, PinnedHostKey};
+pub use host_key::{
+    probe_host_key, probe_host_key_teleport, probe_host_key_via, ObservedHostKey, PinnedHostKey,
+};
 pub use private_key::{generate_rsa_key, validate_private_key};
 pub use proxy::{ProxyKind, ProxyOptions};
 pub use session::{connect, connect_via, Auth, ConnectOptions, Endpoint, Session};
 pub use shell::{Shell, ShellEvent};
 pub use sudo::SudoStatus;
+pub use teleport::TeleportRoute;

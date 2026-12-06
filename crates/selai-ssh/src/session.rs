@@ -57,6 +57,8 @@ pub struct ConnectOptions {
     pub pinned: Vec<PinnedHostKey>,
     pub connect_timeout: Duration,
     pub keepalive: Option<Duration>,
+    /// Optional Teleport route. Native OpenSSH authentication is required.
+    pub teleport: Option<crate::TeleportRoute>,
 }
 
 /// An authenticated transport. Terminal and exec channels are opened on it.
@@ -225,6 +227,18 @@ pub async fn connect_via(
     opts: ConnectOptions,
     proxy: Option<crate::ProxyOptions>,
 ) -> Result<Session, SshError> {
+    if opts.teleport.is_some() {
+        if proxy.is_some() {
+            return Err(SshError::Protocol(
+                "A host cannot use an HTTP proxy and a Teleport route at the same time.".into(),
+            ));
+        }
+        if !matches!(&opts.auth, Auth::Native(_)) {
+            return Err(SshError::Protocol(
+                "Teleport routes require system OpenSSH authentication.".into(),
+            ));
+        }
+    }
     if matches!(&opts.auth, Auth::Native(_)) {
         let native = crate::native::NativeSession::connect(&opts, proxy).await?;
         let verifier = PinVerifier::new(opts.pinned.clone()).0;
