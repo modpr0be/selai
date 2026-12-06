@@ -9,7 +9,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -45,6 +45,11 @@ const BACKGROUND_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// A broken or hung `tsh` must never keep a vault lock waiting.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION_PROBE_POLL: Duration = Duration::from_millis(25);
+/// `ETXTBSY` can outlive the stage-and-rename of a freshly installed `tsh`, so
+/// each spawn gets three attempts 50 ms apart. Every other spawn error is
+/// returned at once.
+const SPAWN_ATTEMPTS: u32 = 3;
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 // ---- views and settings -----------------------------------------------------
 
@@ -228,13 +233,33 @@ fn parse_tsh_version(output: &str) -> Option<Version> {
     })
 }
 
+/// Runs one `tsh` spawn, retrying only while the kernel reports the binary is
+/// still open for writing. Attempts are bounded so a real `ETXTBSY` becomes an
+/// error instead of a hang.
+fn spawn_with_busy_retry(command: &mut Command) -> std::io::Result<Child> {
+    let mut attempt = 1;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(SPAWN_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn probe_version(path: &Path) -> Option<String> {
-    let mut child = version_request(&path.display().to_string())
+    let mut command = version_request(&path.display().to_string());
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = spawn_with_busy_retry(&mut command).ok()?;
     let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
     loop {
         match child.try_wait() {

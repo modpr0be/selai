@@ -54,6 +54,11 @@ const MAX_PENDING_CHARS: usize = 4 * 1024;
 const MAX_PROMPT_CHARS: usize = 512;
 const MAX_URL_CHARS: usize = 2048;
 const MAX_ANSWER_BYTES: usize = 8192;
+/// `ETXTBSY` can outlive the stage-and-rename of a freshly installed `tsh`, so
+/// each spawn gets three attempts 50 ms apart. Every other spawn error is
+/// returned at once.
+const SPAWN_ATTEMPTS: u32 = 3;
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 // ---- views ------------------------------------------------------------------
 
@@ -379,7 +384,7 @@ impl TeleportSessionService {
         let mut command = tsh_command(binary);
         command.args(params.args());
         command.stdin(Stdio::piped());
-        let mut child = match command.spawn() {
+        let mut child = match spawn_with_busy_retry(&mut command).await {
             Ok(child) => child,
             Err(_) => {
                 self.fail_if(
@@ -882,8 +887,8 @@ async fn run_capture(
     let mut command = tsh_command(binary);
     command.args(args);
     command.stdin(Stdio::null());
-    let mut child = command
-        .spawn()
+    let mut child = spawn_with_busy_retry(&mut command)
+        .await
         .map_err(|_| error("Could not start tsh; check the Teleport binary path."))?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill().await;
@@ -917,6 +922,26 @@ async fn run_capture(
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         success: status.success(),
     })
+}
+
+/// Runs one `tsh` spawn, retrying only while the kernel reports the binary is
+/// still open for writing. Attempts are bounded so a real `ETXTBSY` becomes an
+/// error instead of a hang.
+async fn spawn_with_busy_retry(command: &mut Command) -> std::io::Result<tokio::process::Child> {
+    let mut attempt = 1;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_ATTEMPTS =>
+            {
+                attempt += 1;
+                tokio::time::sleep(SPAWN_RETRY_DELAY).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn tsh_command(binary: &Path) -> Command {
@@ -1150,7 +1175,9 @@ fn redact_bearer_tokens(line: &str) -> String {
             continue;
         }
         let mut position = skip_spaces(line.as_bytes(), end);
-        if line
+        // `Bearer:: VALUE` puts more than one separator between the scheme and
+        // the value, so every separator is skipped instead of only the first.
+        while line
             .as_bytes()
             .get(position)
             .is_some_and(|byte| matches!(byte, b':' | b'='))
@@ -1326,11 +1353,13 @@ fn is_launch_url_token(token: &str) -> bool {
 fn is_secret_like_token(token: &str) -> bool {
     let jwt = token.starts_with("eyJ") && token.contains('.');
     // A keyed token such as `id_token=eyJ...` is one whitespace-delimited
-    // token, so the JWT after the first separator is checked inside the token.
-    // The first separator matters: a padded JWT has more `=` signs inside it.
-    let labeled_jwt = token
-        .split_once(['=', ':'])
-        .is_some_and(|(_, value)| value.starts_with("eyJ") && value.contains('.'));
+    // token, so the JWT after a separator is checked inside the token. Every
+    // separator counts, as in `a=b=eyJ...` or `foo:bar=eyJ...`; a padded JWT
+    // has more `=` signs but always starts right after the first one.
+    let labeled_jwt = token.match_indices(['=', ':']).any(|(index, separator)| {
+        let value = &token[index + separator.len()..];
+        value.starts_with("eyJ") && value.contains('.')
+    });
     let allowed = token
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'));
@@ -1929,6 +1958,56 @@ exit 1"#;
         );
     }
 
+    #[tokio::test]
+    async fn failed_login_drain_delivers_a_stderr_line_written_after_the_child_exits() {
+        let directory = TempDir::new().expect("temp dir");
+        // The background subshell inherits the stderr pipe, waits until the
+        // direct `tsh login` child has been reaped, then writes the sentence.
+        // The sentence can reach the backend only through the post-exit drain
+        // on the non-zero exit branch.
+        let body = "if [ \"$1\" = \"login\" ]; then\n  ( while kill -0 \"$$\" 2>/dev/null; do sleep 0.01; done; sleep 0.05; printf '%s\\n' 'The Teleport proxy rejected this login.' >&2 ) &\n  exit 1\nfi\nexit 1";
+        let binary = write_script(directory.path(), body);
+        let service = TeleportSessionService::default();
+        let prepared = Prepared {
+            binary,
+            drain: CancellationToken::new(),
+        };
+
+        let view = service.login(&prepared, params()).await;
+
+        assert_eq!(view.state, "error");
+        assert!(view.error.is_some());
+        let serialized = serde_json::to_string(&view).expect("view json");
+        assert!(
+            !serialized.contains("The Teleport proxy rejected this login."),
+            "the normal session view leaked the drained tsh error: {serialized}"
+        );
+        let details = service.redacted_details().expect("backend details");
+        assert!(
+            details.contains("The Teleport proxy rejected this login."),
+            "the failure-branch drain lost the post-exit tsh error: {details}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_retry_fails_a_missing_binary_without_the_retry_delay() {
+        let directory = TempDir::new().expect("temp dir");
+        let missing = directory.path().join("missing-tsh");
+        let mut command = tsh_command(&missing);
+        let started = std::time::Instant::now();
+
+        let error = spawn_with_busy_retry(&mut command)
+            .await
+            .expect_err("a missing binary must fail");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            started.elapsed() < SPAWN_RETRY_DELAY,
+            "a missing binary waited for the busy retry: {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn details_redaction_removes_tokens_codes_passwords_and_urls() {
         let raw = "$ tsh login --browser=none\n\
@@ -1948,6 +2027,9 @@ exit 1"#;
             AbCdEf0123456789AbCdEf0123456789AbCdEf01.\n\
             Got AbCdEf0123456789AbCdEf0123456789AbCdEf01: retrying\n\
             Bearer: BEARERCOLON\n\
+            Bearer:: BEARERDOUBLECOLON\n\
+            a=b=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IifQ.c2ln\n\
+            foo:bar=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYXJvbCJ9.c2ln\n\
             id_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2ln\n\
             id_token=eyJhbGciOiJub25lIn0=.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl\n\
             Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P+\n\
@@ -1989,6 +2071,9 @@ exit 1"#;
             "placeholder-four",
             "host.invalid",
             "BEARERCOLON",
+            "BEARERDOUBLECOLON",
+            "eyJzdWIiOiJib2IifQ",
+            "eyJzdWIiOiJjYXJvbCJ9",
             "ftp-password",
             "ftp://",
             "abcdef123456",
@@ -2023,6 +2108,7 @@ exit 1"#;
         }
         assert!(redacted.contains("password:"));
         assert!(redacted.contains("Bearer:"));
+        assert!(redacted.contains("Bearer::"));
         assert!(redacted.contains("Got "));
         assert!(redacted.contains(" retrying"));
         assert!(redacted.contains("Visit "));
