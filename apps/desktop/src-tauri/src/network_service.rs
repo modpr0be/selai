@@ -249,7 +249,13 @@ impl Services {
             TeleportRoute::validate_proxy(&input.proxy).map_err(|e| invalid(e.to_string()))?;
         let cluster =
             TeleportRoute::validate_cluster(&input.cluster).map_err(|e| invalid(e.to_string()))?;
-        let user = TeleportRoute::validate_user(&input.user).map_err(|e| invalid(e.to_string()))?;
+        let user = TeleportRoute::validate_user(&input.user).map_err(|error| {
+            invalid(
+                error
+                    .to_string()
+                    .replace("SSH username", "Teleport account"),
+            )
+        })?;
         let id = input
             .id
             .as_deref()
@@ -433,6 +439,11 @@ impl Services {
         }
         let proxy = self.proxy_for_host(id)?;
         let auth = self.load_auth(id, &host)?;
+        let teleport = tokio::select! {
+            biased;
+            _ = self.agent.drain.cancelled() => return Err(invalid("The vault is locking.")),
+            route = self.teleport_route_for_host(host_id) => route?,
+        };
         let options = ConnectOptions {
             endpoint: Endpoint::new(host.hostname, host.port),
             username: host.username.clone(),
@@ -440,7 +451,7 @@ impl Services {
             pinned: pins,
             connect_timeout: Duration::from_secs(host.connect_timeout_seconds.into()),
             keepalive: Some(Duration::from_secs(30)),
-            teleport: None,
+            teleport,
         };
         let session = tokio::select! {biased;_=self.agent.drain.cancelled()=>return Err(invalid("The vault is locking.")),result=selai_ssh::connect_via(options,proxy)=>result};
         match session {
@@ -782,7 +793,19 @@ mod tests {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod teleport_profile_tests {
     use super::*;
-    use crate::dto::HostInput;
+    use crate::dto::{HostInput, TeleportAssignmentInput};
+
+    fn services() -> Services {
+        Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services")
+    }
+
+    fn stored_assignment(services: &Services, host_id: &str) -> Option<String> {
+        services
+            .lock_db_pub()
+            .expect("db")
+            .host_proxy(host_id)
+            .expect("assignment")
+    }
 
     #[cfg(unix)]
     fn write_executable(path: &std::path::Path, body: &str) {
@@ -807,16 +830,18 @@ mod teleport_profile_tests {
             label: "Teleport host".into(),
             group_id: None,
             proxy_id: None,
+            teleport_assignment: None,
             hostname: "node.cluster.example.com".into(),
             port: 22,
             username: "alice".into(),
-            auth_method: "password".into(),
+            // Teleport routes require system OpenSSH authentication.
+            auth_method: "auto".into(),
             private_key_path: None,
             connect_timeout_seconds: 10,
             keep_alive_seconds: 30,
             terminal_type: "xterm-256color".into(),
             notes: None,
-            password: Some("host-secret".into()),
+            password: None,
             key_passphrase: None,
         }
     }
@@ -828,6 +853,35 @@ mod teleport_profile_tests {
             cluster: "cluster.example.com".into(),
             user: "alice".into(),
         }
+    }
+
+    fn password_host_input() -> HostInput {
+        HostInput {
+            auth_method: "password".into(),
+            password: Some("host-secret".into()),
+            ..host_input()
+        }
+    }
+
+    fn saved_proxy(services: &Services) -> ProxyView {
+        services
+            .proxy_save(ProxyInput {
+                id: None,
+                name: "Local gateway".into(),
+                kind: "http".into(),
+                hostname: "127.0.0.1".into(),
+                port: 8080,
+                username: None,
+                password: None,
+                clear_password: false,
+            })
+            .expect("proxy")
+    }
+
+    fn save_profile(services: &Services) -> TeleportProfileView {
+        services
+            .teleport_profile_save(valid_profile())
+            .expect("teleport profile")
     }
 
     #[test]
@@ -1162,6 +1216,440 @@ mod teleport_profile_tests {
         assert_eq!(
             services.host_get(&host.id).expect("get").proxy_id,
             Some(proxy.id)
+        );
+    }
+
+    #[test]
+    fn explicit_route_intents_switch_and_clear_the_assignment() {
+        let services = services();
+        let host = services.host_save(host_input()).expect("host");
+        let profile = save_profile(&services);
+        let proxy = saved_proxy(&services);
+
+        let routed = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(host.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("direct to Teleport");
+        assert_eq!(
+            routed.teleport_profile_id.as_deref(),
+            Some(profile.id.as_str())
+        );
+        assert_eq!(routed.proxy_id, None);
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+
+        // Omitting the intent keeps the route while unrelated fields change.
+        let edited = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                notes: Some("metadata only".into()),
+                ..host_input()
+            })
+            .expect("metadata edit");
+        assert_eq!(
+            edited.teleport_profile_id.as_deref(),
+            Some(profile.id.as_str())
+        );
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+
+        // An explicit null clears the route, even without a proxy.
+        let cleared = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(edited.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+                ..host_input()
+            })
+            .expect("Teleport to direct");
+        assert_eq!(cleared.teleport_profile_id, None);
+        assert_eq!(cleared.proxy_id, None);
+        assert_eq!(stored_assignment(&services, &host.id), None);
+
+        // Direct to proxy still follows proxy_id.
+        let proxy_host = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(cleared.updated_at_ms),
+                proxy_id: Some(proxy.id.clone()),
+                ..host_input()
+            })
+            .expect("direct to proxy");
+        assert_eq!(proxy_host.proxy_id.as_deref(), Some(proxy.id.as_str()));
+        assert_eq!(proxy_host.teleport_profile_id, None);
+
+        // Proxy to Teleport sends a clear intent for the route row.
+        let routed = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(proxy_host.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("proxy to Teleport");
+        assert_eq!(
+            routed.teleport_profile_id.as_deref(),
+            Some(profile.id.as_str())
+        );
+        assert_eq!(routed.proxy_id, None);
+
+        // Teleport to direct in one request.
+        let direct = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+                ..host_input()
+            })
+            .expect("Teleport to direct again");
+        assert_eq!(direct.teleport_profile_id, None);
+        assert_eq!(direct.proxy_id, None);
+        assert_eq!(stored_assignment(&services, &host.id), None);
+    }
+
+    #[test]
+    fn failed_saves_leave_the_assignment_unchanged() {
+        let services = services();
+        let host = services.host_save(host_input()).expect("host");
+        let profile = save_profile(&services);
+        let routed = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(host.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("assigned");
+
+        // A stale version is refused before the route row is touched.
+        services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(0),
+                teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+                ..host_input()
+            })
+            .expect_err("stale version");
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+
+        // A missing profile is refused.
+        services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(HostId::new().to_string()),
+                }),
+                ..host_input()
+            })
+            .expect_err("missing profile");
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+
+        // A username Teleport cannot route is refused.
+        let error = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                username: "alice/bob".into(),
+                ..host_input()
+            })
+            .expect_err("invalid Teleport username");
+        assert!(error.message.contains("SSH username"), "{}", error.message);
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+
+        // Invalid host input never reaches the route row.
+        services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                label: "   ".into(),
+                ..host_input()
+            })
+            .expect_err("invalid label");
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+
+        // A proxy and Teleport profile in the same request is a conflict.
+        let proxy = saved_proxy(&services);
+        let error = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                proxy_id: Some(proxy.id.clone()),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect_err("conflicting routes");
+        assert!(error.message.contains("not both"), "{}", error.message);
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+
+        // An assignment that names a non-Teleport profile is refused.
+        let error = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(proxy.id),
+                }),
+                ..host_input()
+            })
+            .expect_err("wrong profile kind");
+        assert!(
+            error.message.contains("another network profile"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            stored_assignment(&services, &host.id),
+            Some(profile.id.clone())
+        );
+    }
+
+    #[test]
+    fn the_profile_error_names_the_teleport_account() {
+        let services = services();
+        let error = services
+            .teleport_profile_save(TeleportProfileInput {
+                user: "bad user".into(),
+                ..valid_profile()
+            })
+            .expect_err("invalid account");
+        assert!(
+            error.message.contains("Teleport account"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("SSH username"), "{}", error.message);
+    }
+
+    #[test]
+    fn native_auth_rules_keep_legacy_routes_and_reject_unsafe_changes() {
+        let services = services();
+        let profile = save_profile(&services);
+
+        // A legacy host with password authentication can keep the assignment
+        // for metadata-only edits.
+        let legacy = services
+            .host_save(password_host_input())
+            .expect("legacy host");
+        services
+            .teleport_profile_assign(&legacy.id, Some(&profile.id))
+            .expect("legacy assignment");
+        let edited = services
+            .host_save(HostInput {
+                id: Some(legacy.id.clone()),
+                expected_updated_at_ms: Some(legacy.updated_at_ms),
+                notes: Some("notes only".into()),
+                ..password_host_input()
+            })
+            .expect("notes-only edit keeps the legacy route");
+        assert_eq!(
+            edited.teleport_profile_id.as_deref(),
+            Some(profile.id.as_str())
+        );
+        assert_eq!(
+            services
+                .host_reveal_password(&legacy.id)
+                .expect("password kept")
+                .as_deref(),
+            Some("host-secret")
+        );
+
+        // Changing the route to direct is always allowed, even off native auth.
+        let cleared = services
+            .host_save(HostInput {
+                id: Some(legacy.id.clone()),
+                expected_updated_at_ms: Some(edited.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+                ..password_host_input()
+            })
+            .expect("legacy clear");
+        assert_eq!(cleared.teleport_profile_id, None);
+
+        // An auth change away from native is refused while Teleport remains.
+        let native = services
+            .host_save(HostInput {
+                label: "Native host".into(),
+                ..host_input()
+            })
+            .expect("native host");
+        let routed = services
+            .host_save(HostInput {
+                id: Some(native.id.clone()),
+                expected_updated_at_ms: Some(native.updated_at_ms),
+                label: "Native host".into(),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("assigned");
+        let error = services
+            .host_save(HostInput {
+                id: Some(native.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                label: "Native host".into(),
+                auth_method: "password".into(),
+                password: Some("new-secret".into()),
+                ..host_input()
+            })
+            .expect_err("non-native auth with Teleport");
+        assert!(
+            error.message.contains("system OpenSSH authentication"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            stored_assignment(&services, &native.id),
+            Some(profile.id.clone())
+        );
+
+        // Selecting Teleport for a password host needs native auth first.
+        let second =
+            Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services");
+        let profile_for_second = save_profile(&second);
+        let error = second
+            .host_save(HostInput {
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile_for_second.id.clone()),
+                }),
+                ..password_host_input()
+            })
+            .expect_err("Teleport needs native auth");
+        assert!(
+            error.message.contains("system OpenSSH authentication"),
+            "{}",
+            error.message
+        );
+        assert!(second
+            .host_list(None, true, None)
+            .expect("list")
+            .items
+            .is_empty());
+
+        // `teleport_profile_assign(host, None)` clears without an auth check.
+        services
+            .teleport_profile_assign(&legacy.id, Some(&profile.id))
+            .expect("assign legacy again");
+        services
+            .teleport_profile_assign(&legacy.id, None)
+            .expect("clear legacy without native auth");
+        assert_eq!(
+            services
+                .host_get(&legacy.id)
+                .expect("get")
+                .teleport_profile_id,
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_route_intents_are_rejected() {
+        let missing = serde_json::from_value::<HostInput>(serde_json::json!({
+            "label": "Web",
+            "hostname": "example.test",
+            "port": 22,
+            "username": "alice",
+            "authMethod": "auto",
+            "connectTimeoutSeconds": 15,
+            "keepAliveSeconds": 30,
+            "terminalType": "xterm-256color",
+            "teleportAssignment": {}
+        }));
+        assert!(
+            missing.is_err(),
+            "an empty assignment object is not a clear"
+        );
+
+        let clear = serde_json::from_value::<HostInput>(serde_json::json!({
+            "label": "Web",
+            "hostname": "example.test",
+            "port": 22,
+            "username": "alice",
+            "authMethod": "auto",
+            "connectTimeoutSeconds": 15,
+            "keepAliveSeconds": 30,
+            "terminalType": "xterm-256color",
+            "teleportAssignment": { "profileId": null }
+        }))
+        .expect("explicit clear");
+        assert_eq!(clear.teleport_assignment.expect("intent").profile_id, None);
+
+        let untouched = serde_json::from_value::<HostInput>(serde_json::json!({
+            "label": "Web",
+            "hostname": "example.test",
+            "port": 22,
+            "username": "alice",
+            "authMethod": "auto",
+            "connectTimeoutSeconds": 15,
+            "keepAliveSeconds": 30,
+            "terminalType": "xterm-256color"
+        }))
+        .expect("omitted intent");
+        assert!(untouched.teleport_assignment.is_none());
+    }
+
+    #[test]
+    fn host_metadata_exposes_only_the_teleport_assignment() {
+        let services = services();
+        let host = services.host_save(host_input()).expect("host");
+        let profile = save_profile(&services);
+        let routed = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(host.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("assigned");
+        assert_eq!(routed.proxy_id, None);
+        assert_eq!(
+            routed.teleport_profile_id.as_deref(),
+            Some(profile.id.as_str())
+        );
+        let listed = services.host_list(None, false, None).expect("list");
+        let view = listed
+            .items
+            .iter()
+            .find(|view| view.id == host.id)
+            .expect("listed host");
+        assert_eq!(view.proxy_id, None);
+        assert_eq!(
+            view.teleport_profile_id.as_deref(),
+            Some(profile.id.as_str())
         );
     }
 }

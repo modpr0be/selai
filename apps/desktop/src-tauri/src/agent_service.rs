@@ -594,6 +594,11 @@ impl Services {
         }
 
         let auth = self.load_auth(host, &host_record)?;
+        let teleport = tokio::select! {
+            biased;
+            _ = self.agent.drain.cancelled() => return Err(CommandError::new(ErrorCode::InvalidInput, "The vault is locking.")),
+            route = self.teleport_route_for_host(host_id) => route?,
+        };
         let session = connect_via(
             ConnectOptions {
                 endpoint: Endpoint::new(host_record.hostname.clone(), host_record.port),
@@ -607,7 +612,7 @@ impl Services {
                     0 => None,
                     s => Some(Duration::from_secs(u64::from(s))),
                 },
-                teleport: None,
+                teleport,
             },
             self.proxy_for_host(host)?,
         )

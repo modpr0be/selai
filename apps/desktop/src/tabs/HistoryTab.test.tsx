@@ -10,6 +10,7 @@ const host: ipc.HostView = {
   id: 'h1',
   label: 'production-web',
   groupId: null,
+  teleportProfileId: null,
   hostname: '10.0.0.5',
   port: 22,
   username: 'ops',

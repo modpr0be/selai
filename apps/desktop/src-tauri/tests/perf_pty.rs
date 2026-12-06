@@ -42,6 +42,7 @@ fn password_host(label: &str, port: u16) -> HostInput {
         label: label.to_owned(),
         group_id: None,
         proxy_id: None,
+        teleport_assignment: None,
         hostname: "127.0.0.1".to_owned(),
         port: u32::from(port),
         username: USER.to_owned(),

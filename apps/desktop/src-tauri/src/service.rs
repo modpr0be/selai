@@ -26,7 +26,7 @@ use selai_domain::{
 use selai_secrets::{SecretKey, SecretStore, SecretValue, SshSecretKind};
 use selai_ssh::{
     connect_via, probe_host_key_teleport, probe_host_key_via, Auth, ConnectOptions, Endpoint,
-    ObservedHostKey, PinnedHostKey, Session, Shell, ShellEvent, SshError,
+    ObservedHostKey, PinnedHostKey, Session, Shell, ShellEvent, SshError, TeleportRoute,
 };
 use selai_storage::{Database, PinOutcome, PinnedKey, ReconcileReport, StorageError};
 use tokio::sync::mpsc;
@@ -246,7 +246,9 @@ impl Services {
                 .into_iter()
                 .map(|host| {
                     let mut view = HostView::from(host);
-                    view.proxy_id = proxy_assignment(&db, &view.id)?;
+                    let (proxy_id, teleport_profile_id) = network_assignment(&db, &view.id)?;
+                    view.proxy_id = proxy_id;
+                    view.teleport_profile_id = teleport_profile_id;
                     Ok(view)
                 })
                 .collect::<Result<_, CommandError>>()?,
@@ -427,7 +429,9 @@ impl Services {
             .map_err(storage_error)?
             .map(HostView::from)
             .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "host not found"))?;
-        view.proxy_id = proxy_assignment(&db, &view.id)?;
+        let (proxy_id, teleport_profile_id) = network_assignment(&db, &view.id)?;
+        view.proxy_id = proxy_id;
+        view.teleport_profile_id = teleport_profile_id;
         Ok(view)
     }
 
@@ -466,14 +470,76 @@ impl Services {
         };
         let id = previous.as_ref().map_or_else(HostId::new, |p| p.id);
         let auth_changed = previous.as_ref().is_some_and(|p| p.auth != settings.auth);
-        // A host has one assignment row. Editing a host that uses a Teleport
-        // route must not silently replace it with an HTTP/SOCKS proxy.
+        // A host has one assignment row. It holds either an HTTP/SOCKS proxy or
+        // a Teleport route, never both.
         let assigned_kind = if previous.is_some() {
             self.assigned_profile_kind(&id.to_string())?
         } else {
             None
         };
-        if input.proxy_id.is_some() && assigned_kind.as_deref() == Some("teleport") {
+        let current_teleport = if assigned_kind.as_deref() == Some("teleport") {
+            self.lock_db()?
+                .host_proxy(&id.to_string())
+                .map_err(storage_error)?
+        } else {
+            None
+        };
+
+        // Validate the complete route intent before any secret write or host
+        // change. A present assignment object must name a real Teleport profile,
+        // and it cannot be combined with an HTTP proxy in the same request.
+        if let Some(profile_id) = input
+            .teleport_assignment
+            .as_ref()
+            .and_then(|assignment| assignment.profile_id.as_deref())
+        {
+            parse_id::<HostId>(profile_id, "Teleport profile")?;
+            let kind = self
+                .lock_db()?
+                .network_profile_kind(profile_id)
+                .map_err(storage_error)?;
+            match kind.as_deref() {
+                Some("teleport") => {}
+                Some(_) => {
+                    return Err(invalid_message(
+                        "This ID belongs to another network profile. Choose a Teleport profile.",
+                    ))
+                }
+                None => {
+                    return Err(CommandError::new(
+                        ErrorCode::NotFound,
+                        "Teleport profile not found.",
+                    ))
+                }
+            }
+            if input.proxy_id.is_some() {
+                return Err(invalid_message(
+                    "Choose one route: an HTTP or SOCKS proxy, or Teleport, not both.",
+                ));
+            }
+        }
+        let selects_teleport = match &input.teleport_assignment {
+            Some(assignment) => assignment.profile_id.is_some(),
+            None => current_teleport.is_some(),
+        };
+        let assignment_changed = match &input.teleport_assignment {
+            Some(assignment) => assignment.profile_id != current_teleport,
+            None => false,
+        };
+        if selects_teleport {
+            // Teleport logs in to the server as the host's SSH username.
+            TeleportRoute::validate_user(settings.username.as_str()).map_err(invalid)?;
+        }
+        if selects_teleport && (assignment_changed || auth_changed) && !settings.auth.uses_native()
+        {
+            return Err(invalid_message(
+                "Teleport routes require system OpenSSH authentication. Choose Automatic or another OpenSSH method.",
+            ));
+        }
+        if current_teleport.is_some()
+            && input.teleport_assignment.is_none()
+            && input.proxy_id.is_some()
+        {
             return Err(invalid_message(
                 "This host already uses a Teleport profile. Remove the Teleport assignment before choosing an HTTP or SOCKS proxy.",
             ));
@@ -566,11 +632,14 @@ impl Services {
                 }
             }
             _ => {
-                if auth_changed {
+                // A Teleport route keeps any stored password and key
+                // passphrase, so switching back to a direct route can reuse
+                // them. A native route without Teleport keeps deleting them.
+                if auth_changed && !selects_teleport {
                     self.secrets.delete(&password_key).map_err(secret_error)?;
                     self.secrets.delete(&passphrase_key).map_err(secret_error)?;
+                    configured = false;
                 }
-                configured = false;
             }
         }
 
@@ -605,13 +674,18 @@ impl Services {
         self.lock_db()?
             .set_credential_configured(id, configured, now)
             .map_err(storage_error)?;
-        let keep_teleport =
-            input.proxy_id.is_none() && assigned_kind.as_deref() == Some("teleport");
-        if !keep_teleport {
-            self.lock_db()?
-                .set_host_proxy(&id.to_string(), input.proxy_id.as_deref())
-                .map_err(storage_error)?;
-        }
+        // 4. Apply the validated route intent after the host row is committed.
+        // The assignment row holds either a proxy or a Teleport profile.
+        let desired_assignment = match &input.teleport_assignment {
+            Some(assignment) => assignment
+                .profile_id
+                .clone()
+                .or_else(|| input.proxy_id.clone()),
+            None => current_teleport.clone().or_else(|| input.proxy_id.clone()),
+        };
+        self.lock_db()?
+            .set_host_proxy(&id.to_string(), desired_assignment.as_deref())
+            .map_err(storage_error)?;
         self.host_get(&saved.id.to_string())
     }
 
@@ -891,6 +965,11 @@ impl Services {
             );
         }
         let auth = self.load_auth(id, &host)?;
+        let teleport = tokio::select! {
+            biased;
+            _ = self.agent.drain.cancelled() => return Err(invalid_message("The vault is locking.")),
+            route = self.teleport_route_for_host(host_id) => route?,
+        };
 
         let options = ConnectOptions {
             endpoint: Endpoint::new(host.hostname.clone(), host.port),
@@ -902,7 +981,7 @@ impl Services {
                 0 => None,
                 s => Some(Duration::from_secs(u64::from(s))),
             },
-            teleport: None,
+            teleport,
         };
         let session = match connect_via(options, self.proxy_for_host(id)?).await {
             Ok(session) => session,
@@ -1408,18 +1487,21 @@ fn bounded_dim(value: u32) -> Result<u32, CommandError> {
     }
 }
 
-/// The HTTP/SOCKS proxy id shown to the UI. A Teleport row shares the
-/// assignment table but is not a proxy, so it is hidden here.
-fn proxy_assignment(db: &Database, host_id: &str) -> Result<Option<String>, CommandError> {
+/// The assignment row as the UI sees it. A Teleport row shares the assignment
+/// table but is not a proxy, and a proxy is not a Teleport route.
+fn network_assignment(
+    db: &Database,
+    host_id: &str,
+) -> Result<(Option<String>, Option<String>), CommandError> {
     let Some(profile_id) = db.host_proxy(host_id).map_err(storage_error)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     match db
         .network_profile_kind(&profile_id)
         .map_err(storage_error)?
     {
-        Some(kind) if kind == "teleport" => Ok(None),
-        _ => Ok(Some(profile_id)),
+        Some(kind) if kind == "teleport" => Ok((None, Some(profile_id))),
+        _ => Ok((Some(profile_id), None)),
     }
 }
 
