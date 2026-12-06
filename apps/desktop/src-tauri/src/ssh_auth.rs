@@ -432,6 +432,23 @@ fn proxy_helper() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, body: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let directory = path.parent().expect("executable directory");
+        let mut staged = tempfile::NamedTempFile::new_in(directory).expect("create fake tsh");
+        staged.write_all(body.as_bytes()).expect("write fake tsh");
+        staged.flush().expect("flush fake tsh");
+        // Close the file, set the mode, then rename into place so a spawn can
+        // never see a half-written or non-executable script.
+        let staged = staged.into_temp_path();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake tsh");
+        staged.persist(path).expect("install fake tsh");
+    }
+
     fn setup() -> (
         Arc<Registry>,
         NativeAuth,
@@ -638,9 +655,9 @@ mod tests {
         let calls = dir.path().join("calls");
         let first = dir.path().join("first");
         let tsh = dir.path().join("tsh");
-        std::fs::write(
+        write_executable(
             &tsh,
-            format!(
+            &format!(
                 "#!/bin/bash\nprintf '{SENTINEL}\\n' >&2\nprintf 'call\\n' >> '{}'\n\
                  if [ -f '{}' ]; then exit 1; fi\ntouch '{}'\n\
                  exec 3<>/dev/tcp/127.0.0.1/{port}\ncat <&3 &\ncat >&3\nwait\n",
@@ -648,12 +665,7 @@ mod tests {
                 first.display(),
                 first.display()
             ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tsh, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        );
         let known_hosts = dir.path().join("known_hosts");
         std::fs::write(
             &known_hosts,

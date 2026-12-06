@@ -784,6 +784,22 @@ mod teleport_profile_tests {
     use super::*;
     use crate::dto::HostInput;
 
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, body: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let directory = path.parent().expect("executable directory");
+        let mut staged = tempfile::NamedTempFile::new_in(directory).expect("create fake tsh");
+        staged.write_all(body.as_bytes()).expect("write fake tsh");
+        staged.flush().expect("flush fake tsh");
+        // Close the file, set the mode, then rename into place so a spawn can
+        // never see a half-written or non-executable script.
+        let staged = staged.into_temp_path();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake tsh");
+        staged.persist(path).expect("install fake tsh");
+    }
+
     fn host_input() -> HostInput {
         HostInput {
             id: None,
@@ -949,8 +965,6 @@ mod teleport_profile_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_active_teleport_session_probes_through_the_route_after_a_status_check() {
-        use std::os::unix::fs::PermissionsExt;
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1000,16 +1014,14 @@ mod teleport_profile_tests {
         std::fs::create_dir_all(&managed).expect("teleport dir");
         let tsh = managed.join("tsh");
         let status = r#"{"active":{"cluster":"cluster.example.com","username":"alice","roles":["access"],"logins":["alice"],"valid_until":"2999-01-01T00:00:00Z"}}"#;
-        std::fs::write(
+        write_executable(
             &tsh,
-            format!(
+            &format!(
                 "#!/bin/bash\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"status\" ]; then\n  printf '%s' '{status}'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > '{}'\nexec 3<>/dev/tcp/127.0.0.1/{port}\ncat <&3 &\ncat >&3\nwait\n",
                 calls.display(),
                 argv.display()
             ),
-        )
-        .expect("fake tsh");
-        std::fs::set_permissions(&tsh, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        );
         std::fs::write(
             dir.path().join("known_hosts"),
             "@cert-authority *.cluster.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\n",
@@ -1063,24 +1075,20 @@ mod teleport_profile_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_expired_teleport_session_blocks_the_probe_before_proxy_ssh() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let calls = dir.path().join("calls");
         let argv = dir.path().join("argv");
         let managed = dir.path().join("teleport");
         std::fs::create_dir_all(&managed).expect("teleport dir");
         let tsh = managed.join("tsh");
-        std::fs::write(
+        write_executable(
             &tsh,
-            format!(
+            &format!(
                 "#!/bin/bash\nprintf '%s\\n' \"$1\" >> '{}'\nif [ \"$1\" = \"status\" ]; then\n  printf 'credentials have expired\\n' >&2\n  exit 1\nfi\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
                 calls.display(),
                 argv.display()
             ),
-        )
-        .expect("fake tsh");
-        std::fs::set_permissions(&tsh, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        );
         std::fs::write(
             dir.path().join("known_hosts"),
             "@cert-authority *.cluster.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\n",

@@ -1087,18 +1087,7 @@ fn redact_urls(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
-        let next = [
-            lower[cursor..]
-                .find("https://")
-                .map(|at| (cursor + at, "https://".len())),
-            lower[cursor..]
-                .find("http://")
-                .map(|at| (cursor + at, "http://".len())),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by_key(|(start, _)| *start);
-        let Some((start, scheme_len)) = next else {
+        let Some((start, scheme_len)) = next_scheme_url(&lower, cursor) else {
             output.push_str(&text[cursor..]);
             break;
         };
@@ -1118,6 +1107,36 @@ fn redact_urls(text: &str) -> String {
     output
 }
 
+/// Finds the start of any `scheme://` URL. The login URL is always HTTPS, but
+/// a diagnostic line can carry a credential in another scheme such as
+/// `ftp://user:password@host`, so every scheme is treated as secret.
+fn next_scheme_url(lower: &str, from: usize) -> Option<(usize, usize)> {
+    let mut search = from;
+    while let Some(offset) = lower[search..].find("://") {
+        let separator = search + offset;
+        let mut start = separator;
+        while start > 0 {
+            let byte = lower.as_bytes()[start - 1];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.') {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        // The backward walk can stop on leading punctuation, as in `...https`
+        // or `9.http`. The scheme starts at the first ASCII letter in the span.
+        if let Some(letter) = lower.as_bytes()[start..separator]
+            .iter()
+            .position(u8::is_ascii_alphabetic)
+        {
+            let scheme_start = start + letter;
+            return Some((scheme_start, separator - scheme_start + "://".len()));
+        }
+        search = separator + "://".len();
+    }
+    None
+}
+
 fn redact_bearer_tokens(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let mut output = String::with_capacity(line.len());
@@ -1130,7 +1149,14 @@ fn redact_bearer_tokens(line: &str) -> String {
             cursor = end;
             continue;
         }
-        let position = skip_spaces(line.as_bytes(), end);
+        let mut position = skip_spaces(line.as_bytes(), end);
+        if line
+            .as_bytes()
+            .get(position)
+            .is_some_and(|byte| matches!(byte, b':' | b'='))
+        {
+            position = skip_spaces(line.as_bytes(), position + 1);
+        }
         let value_end = line[position..]
             .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
             .map(|offset| position + offset)
@@ -1266,13 +1292,20 @@ fn redact_free_tokens(text: &str) -> String {
 }
 
 fn redact_token(token: &str) -> String {
-    if is_one_time_code(token) {
+    let trimmed = token.trim_end_matches(|c: char| c.is_ascii_punctuation());
+    if is_one_time_code(trimmed) {
         return "[redacted-code]".into();
     }
     if is_launch_url_token(token) {
         return "[redacted-url]".into();
     }
-    if is_secret_like_token(token) {
+    // Only sentence punctuation is trimmed here. `+`, `/`, `=`, `_`, and `-`
+    // belong to the base64 and base64url alphabets, so a token that ends in
+    // one of them is still checked in full.
+    let secret_candidate = token.trim_end_matches(|c: char| {
+        c.is_ascii_punctuation() && !matches!(c, '+' | '/' | '=' | '_' | '-')
+    });
+    if is_secret_like_token(secret_candidate) {
         return "[redacted-token]".into();
     }
     token.to_owned()
@@ -1292,12 +1325,18 @@ fn is_launch_url_token(token: &str) -> bool {
 
 fn is_secret_like_token(token: &str) -> bool {
     let jwt = token.starts_with("eyJ") && token.contains('.');
+    // A keyed token such as `id_token=eyJ...` is one whitespace-delimited
+    // token, so the JWT after the first separator is checked inside the token.
+    // The first separator matters: a padded JWT has more `=` signs inside it.
+    let labeled_jwt = token
+        .split_once(['=', ':'])
+        .is_some_and(|(_, value)| value.starts_with("eyJ") && value.contains('.'));
     let allowed = token
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'));
     let mixed =
         token.chars().any(|c| c.is_ascii_digit()) && token.chars().any(|c| c.is_ascii_alphabetic());
-    jwt || (allowed && token.len() >= 32 && mixed)
+    jwt || labeled_jwt || (allowed && token.len() >= 32 && mixed)
 }
 
 fn truncate_chars(text: String, max: usize) -> String {
@@ -1665,6 +1704,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_exit_drain_delivers_a_url_written_after_login_exits() {
+        let directory = TempDir::new().expect("temp dir");
+        let json = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
+        // The background subshell inherits the stdout pipe, waits until the
+        // direct `tsh login` child has been reaped, sleeps, and only then
+        // writes the URL. The URL cannot be read before `child.wait()` is
+        // ready, so it can only reach the view through the post-exit drain.
+        let body = format!(
+            "if [ \"$1\" = \"login\" ]; then\n  ( while kill -0 \"$$\" 2>/dev/null; do sleep 0.01; done; sleep 0.05; printf '%s\\n' 'https://teleport.example.com:3080/web/launch/drained' ) &\n  exit 0\nfi\n{}",
+            status_branch(&json)
+        );
+        let binary = write_script(directory.path(), &body);
+        let service = TeleportSessionService::default();
+        let prepared = Prepared {
+            binary,
+            drain: CancellationToken::new(),
+        };
+
+        let view = service.login(&prepared, params()).await;
+
+        assert_eq!(
+            view.verification_url.as_deref(),
+            Some("https://teleport.example.com:3080/web/launch/drained")
+        );
+        assert_eq!(view.state, "active");
+        assert!(view.error.is_none());
+    }
+
+    #[tokio::test]
     async fn prompt_answers_reach_the_process_and_are_not_reported() {
         let directory = TempDir::new().expect("temp dir");
         let json = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
@@ -1877,11 +1945,29 @@ exit 1"#;
             localhost/web/launch/SECRET\n\
             eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl\n\
             AbCdEf0123456789AbCdEf0123456789AbCdEf01\n\
+            AbCdEf0123456789AbCdEf0123456789AbCdEf01.\n\
+            Got AbCdEf0123456789AbCdEf0123456789AbCdEf01: retrying\n\
+            Bearer: BEARERCOLON\n\
+            id_token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2ln\n\
+            id_token=eyJhbGciOiJub25lIn0=.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl\n\
+            Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P+\n\
+            Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P/\n\
+            Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P=\n\
+            Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P_\n\
+            Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P-\n\
+            see ...https://user:placeholder-one@host.invalid/file\n\
+            see +https://user:placeholder-two@host.invalid/file\n\
+            9.http://user:placeholder-three@host.invalid/file\n\
+            open ...ftp://user:placeholder-four@host.invalid/file\n\
+            Visit ftp://user:ftp-password@host/file\n\
             Authorization: Bearer abcdef123456\n";
         let redacted = redact_details(raw);
         for secret in [
             "https://",
             "eyJhbGci",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJhbGciOiJub25lIn0",
+            "Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P+",
             "changeme",
             "changeme2",
             "horse battery",
@@ -1893,6 +1979,18 @@ exit 1"#;
             "localhost",
             "SECRET",
             "AbCdEf0123456789AbCdEf0123456789AbCdEf01",
+            "Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P/",
+            "Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P=",
+            "Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P_",
+            "Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0P-",
+            "placeholder-one",
+            "placeholder-two",
+            "placeholder-three",
+            "placeholder-four",
+            "host.invalid",
+            "BEARERCOLON",
+            "ftp-password",
+            "ftp://",
             "abcdef123456",
         ] {
             assert!(
@@ -1901,7 +1999,33 @@ exit 1"#;
             );
         }
         assert!(redacted.contains("$ tsh login"));
+        for url in [
+            "see ...https://user:placeholder-one@host.invalid/file",
+            "see +https://user:placeholder-two@host.invalid/file",
+            "9.http://user:placeholder-three@host.invalid/file",
+            "open ...ftp://user:placeholder-four@host.invalid/file",
+        ] {
+            assert!(
+                !redacted.contains(url),
+                "{url:?} survived redaction: {redacted}"
+            );
+        }
+        for prefix in [
+            "see ...[redacted-url]",
+            "see +[redacted-url]",
+            "9.[redacted-url]",
+            "open ...[redacted-url]",
+        ] {
+            assert!(
+                redacted.contains(prefix),
+                "the text before the scheme was lost: {redacted}"
+            );
+        }
         assert!(redacted.contains("password:"));
+        assert!(redacted.contains("Bearer:"));
+        assert!(redacted.contains("Got "));
+        assert!(redacted.contains(" retrying"));
+        assert!(redacted.contains("Visit "));
         assert!(
             redacted.contains("123456789"),
             "a 9-digit number is not a one-time code: {redacted}"

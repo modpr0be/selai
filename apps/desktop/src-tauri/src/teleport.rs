@@ -1557,15 +1557,27 @@ mod tests {
         }]))
     }
 
-    fn write_binary(directory: &Path, contents: &str) -> PathBuf {
-        fs::create_dir_all(directory).expect("create directory");
-        let path = directory.join(binary_name());
-        fs::write(&path, contents).expect("write binary");
+    fn write_executable(path: &Path, contents: &str) {
+        use std::io::Write;
+        let directory = path.parent().expect("executable directory");
+        let mut staged = tempfile::NamedTempFile::new_in(directory).expect("create binary");
+        staged.write_all(contents.as_bytes()).expect("write binary");
+        staged.flush().expect("flush binary");
+        // Close the file, set the mode, then rename into place so a spawn can
+        // never see a half-written or non-executable binary.
+        let staged = staged.into_temp_path();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).expect("chmod");
         }
+        staged.persist(path).expect("install binary");
+    }
+
+    fn write_binary(directory: &Path, contents: &str) -> PathBuf {
+        fs::create_dir_all(directory).expect("create directory");
+        let path = directory.join(binary_name());
+        write_executable(&path, contents);
         path
     }
 
@@ -1574,14 +1586,10 @@ mod tests {
         let staging = TempDir::new().expect("staging");
         let teleport = staging.path().join("teleport");
         fs::create_dir(&teleport).expect("teleport folder");
-        fs::write(
-            teleport.join("tsh"),
-            format!("#!/bin/sh\necho 'Teleport v{version} git:v{version}'\n"),
-        )
-        .expect("script");
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(teleport.join("tsh"), fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        write_executable(
+            &teleport.join("tsh"),
+            &format!("#!/bin/sh\necho 'Teleport v{version} git:v{version}'\n"),
+        );
         let archive = staging.path().join("teleport.tar.gz");
         let status = Command::new("tar")
             .args(["-czf"])

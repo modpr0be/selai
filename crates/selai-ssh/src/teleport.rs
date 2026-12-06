@@ -985,6 +985,37 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn spawn_fails_without_the_retry_delay_for_a_missing_tsh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing-tsh");
+        let route = route(&missing, &known_hosts(dir.path()));
+        // The retry delay is 50 ms, so a 40 ms bound fails the mutated code
+        // that retries a `NotFound` spawn while staying generous for process
+        // creation on a loaded builder.
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(40),
+            route.spawn("alice", "node.cluster.example.com", 22),
+        )
+        .await
+        .expect("a missing tsh must fail without the 50 ms retry delay");
+        let error = match outcome {
+            Ok(_) => panic!("a missing tsh must not spawn"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, SshError::Protocol(ref message) if message.contains("could not start")),
+            "unexpected error: {error}"
+        );
+        assert!(
+            started.elapsed() < SPAWN_RETRY_DELAY,
+            "spawn waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn probe_runs_through_the_fake_tsh_before_the_first_connection() {
         let server = test_server().await;
         let dir = tempfile::tempdir().expect("tempdir");
