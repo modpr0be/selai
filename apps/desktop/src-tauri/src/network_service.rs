@@ -1837,4 +1837,69 @@ mod teleport_profile_tests {
             Some(profile.id.as_str())
         );
     }
+
+    #[test]
+    fn host_list_reports_password_configured_for_saved_passwords_only() {
+        let app = services();
+        let saved = app.host_save(password_host_input()).expect("password host");
+        let key_only = app
+            .host_save(HostInput {
+                label: "Key host".into(),
+                auth_method: "private_key".into(),
+                private_key_path: Some("/tmp/selai-test-private-key".into()),
+                ..host_input()
+            })
+            .expect("key-only host");
+
+        let listed = app.host_list(None, false, None).expect("list");
+        let password_view = listed
+            .items
+            .iter()
+            .find(|view| view.id == saved.id)
+            .expect("password host listed");
+        assert!(
+            password_view.password_configured,
+            "a saved password must be reported by host_list"
+        );
+        let key_view = listed
+            .items
+            .iter()
+            .find(|view| view.id == key_only.id)
+            .expect("key-only host listed");
+        assert!(
+            !key_view.password_configured,
+            "a key-only host has no password to report"
+        );
+    }
+
+    #[test]
+    fn a_locked_store_still_lists_hosts_but_refuses_reveal() {
+        let store = Arc::new(selai_secrets::MemoryStore::new());
+        let services = Services::in_memory(store.clone()).expect("services");
+        let host = services
+            .host_save(password_host_input())
+            .expect("password host");
+
+        store.fail_all_with(selai_secrets::SecretError::Locked);
+
+        let got = services
+            .host_get(&host.id)
+            .expect("host metadata while the store is locked");
+        assert!(!got.password_configured);
+
+        let listed = services
+            .host_list(None, false, None)
+            .expect("list while the store is locked");
+        let view = listed
+            .items
+            .iter()
+            .find(|view| view.id == host.id)
+            .expect("host still listed while the store is locked");
+        assert!(!view.password_configured);
+
+        let error = services
+            .host_reveal_password(&host.id)
+            .expect_err("reveal must surface the locked store");
+        assert_eq!(error.code, ErrorCode::SecretStoreLocked);
+    }
 }
