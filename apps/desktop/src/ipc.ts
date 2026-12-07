@@ -88,6 +88,16 @@ export interface TeleportActiveSession {
   /** RFC 3339 timestamp from `tsh status`. Format it in local time. */
   validUntil: string;
   expired: boolean;
+  /** The proxy from `tsh status` as `host:port`; null when tsh omitted it. */
+  proxy: string | null;
+}
+
+/** One node from `tsh ls`, reduced to the fields the host migration uses. */
+export interface TeleportNode {
+  id: string;
+  hostname: string;
+  addr: string;
+  subKind: string;
 }
 
 export interface TeleportSessionStatus {
@@ -109,6 +119,10 @@ export interface TeleportLoginInput {
 
 export function teleportSessionStatus(): Promise<TeleportSessionStatus> {
   return invoke<TeleportSessionStatus>('teleport_session_status');
+}
+
+export function teleportNodeList(): Promise<TeleportNode[]> {
+  return invoke<TeleportNode[]>('teleport_node_list');
 }
 
 export function teleportSessionLogin(input: TeleportLoginInput): Promise<TeleportSessionStatus> {

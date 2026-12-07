@@ -117,6 +117,7 @@ pub fn run() {
             teleport_session::teleport_session_logout,
             teleport_session::teleport_session_details,
             teleport_session::teleport_session_open_url,
+            teleport_session::teleport_node_list,
             network_commands::proxy_list,
             network_commands::forward_watch,
             network_commands::transfer_watch,

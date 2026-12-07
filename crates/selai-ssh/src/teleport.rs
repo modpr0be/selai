@@ -267,9 +267,10 @@ impl TeleportRoute {
         {
             return Ok(());
         }
-        Err(invalid(
-            "The Teleport cluster does not list this host in known_hosts. Check the host name or sign in again.",
-        ))
+        Err(invalid(&format!(
+            "The Teleport cluster does not list this host in known_hosts. Check the host name or sign in again. Teleport hosts are named <server>.{}.",
+            self.cluster
+        )))
     }
 
     /// Finds the certificate authority in the `tsh` known_hosts file that
@@ -831,7 +832,12 @@ mod tests {
         route
             .confirm_known_host("node.cluster.example.com")
             .expect("member host");
-        assert!(route.confirm_known_host("node.other.example.com").is_err());
+        let error = route
+            .confirm_known_host("node.other.example.com")
+            .expect_err("unknown host");
+        assert!(error
+            .to_string()
+            .contains("Teleport hosts are named <server>.cluster.example.com."));
         let missing = TeleportRoute::new(
             "/bin/tsh",
             "proxy.example.com:443",

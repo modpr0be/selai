@@ -207,6 +207,10 @@ describe('network management flows', () => {
     api.hostSave.mockResolvedValue({ ...throughProxy, proxyId: null, teleportProfileId: 'tp-1' });
     render(<HostForm host={throughProxy} onCancel={vi.fn()} onSaved={vi.fn()} />);
     fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    // A Teleport route cannot use the raw IPv4 address in the host fixture.
+    fireEvent.change(screen.getByLabelText('Host name or IP'), {
+      target: { value: 'staging.teleport.example.com' },
+    });
     fireEvent.change(screen.getByLabelText('Teleport proxy'), { target: { value: 'teleport.example.com:443' } });
     fireEvent.change(screen.getByLabelText('Cluster'), { target: { value: 'teleport.example.com' } });
     fireEvent.change(screen.getByLabelText('Teleport account'), { target: { value: 'alice' } });
@@ -214,6 +218,7 @@ describe('network management flows', () => {
     await waitFor(() =>
       expect(api.hostSave).toHaveBeenCalledWith(
         expect.objectContaining({
+          hostname: 'staging.teleport.example.com',
           proxyId: null,
           teleportAssignment: { profileId: 'tp-1' },
         }),

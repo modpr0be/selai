@@ -78,6 +78,7 @@ const sessionActive: ipc.TeleportSessionStatus = {
     logins: ['alice'],
     validUntil: '2999-01-01T00:00:00Z',
     expired: false,
+    proxy: 'teleport.example.com:443',
   },
 };
 
@@ -360,5 +361,82 @@ describe('SettingsPage', () => {
     await waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
     expect(await screen.findByRole('button', { name: 'Sign in' })).toBeEnabled();
     expect(screen.queryByText(/Signed in as/)).not.toBeInTheDocument();
+  });
+
+  it('does not load Teleport nodes or show the migration banner while signed out (AC7)', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    const nodes = vi.spyOn(ipc, 'teleportNodeList');
+    const hosts = vi.spyOn(ipc, 'hostList');
+    render(<SettingsPage />);
+
+    expect(await screen.findByLabelText('Teleport proxy')).toBeVisible();
+    expect(nodes).not.toHaveBeenCalled();
+    expect(hosts).not.toHaveBeenCalled();
+    expect(screen.queryByText(/saved host/i)).not.toBeInTheDocument();
+  });
+
+  it('does not show the migration banner for an expired session (AC7)', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue({
+      ...sessionActive,
+      state: 'expired',
+      active: {
+        ...sessionActive.active!,
+        validUntil: '2000-01-01T00:00:00Z',
+        expired: true,
+      },
+    });
+    const nodes = vi.spyOn(ipc, 'teleportNodeList');
+    const hosts = vi.spyOn(ipc, 'hostList');
+    render(<SettingsPage />);
+
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeEnabled();
+    expect(nodes).not.toHaveBeenCalled();
+    expect(hosts).not.toHaveBeenCalled();
+    expect(screen.queryByText(/saved host/i)).not.toBeInTheDocument();
+  });
+
+  it('shows the migration banner, opens the review, and hides on Not now (AC7)', async () => {
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportInstalled);
+    vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue(sessionActive);
+    vi.spyOn(ipc, 'teleportNodeList').mockResolvedValue([
+      { id: 'node-1', hostname: 'automation', addr: '10.1.1.66:3022', subKind: 'agent' },
+    ]);
+    vi.spyOn(ipc, 'hostList').mockResolvedValue({
+      items: [{
+        id: 'host-1',
+        label: 'automation',
+        groupId: null,
+        proxyId: null,
+        teleportProfileId: null,
+        hostname: '100.122.81.18',
+        port: 22,
+        username: 'alice',
+        authMethod: 'auto',
+        privateKeyPath: null,
+        connectTimeoutSeconds: 15,
+        keepAliveSeconds: 30,
+        terminalType: 'xterm-256color',
+        notes: null,
+        credentialConfigured: false,
+        passwordConfigured: false,
+        updatedAtMs: 1,
+        lastConnectedAtMs: null,
+        archived: false,
+        kind: 'ssh',
+      }],
+      nextCursor: null,
+    });
+    vi.spyOn(ipc, 'teleportProfileList').mockResolvedValue([]);
+    render(<SettingsPage />);
+
+    expect(await screen.findByText(/1 saved host matches servers in teleport.example.com/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Review hosts' }));
+    expect(await screen.findByRole('dialog')).toHaveTextContent('Use Teleport for saved hosts');
+    fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+    await waitFor(() =>
+      expect(screen.queryByText(/saved host matches servers in teleport.example.com/)).not.toBeInTheDocument());
   });
 });
