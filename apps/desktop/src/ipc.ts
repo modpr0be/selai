@@ -170,6 +170,8 @@ export interface HostView {
   label: string;
   groupId: string | null;
   proxyId?: string | null;
+  /** Set when the host's route is Teleport; `proxyId` is then null. */
+  teleportProfileId: string | null;
   hostname: string;
   port: number;
   username: string;
@@ -200,6 +202,11 @@ export interface HostInput {
   label: string;
   groupId?: string | null;
   proxyId?: string | null;
+  /**
+   * Route intent. Omit it to keep the stored route; `profileId: null` clears a
+   * Teleport route, and a profile ID selects Teleport.
+   */
+  teleportAssignment?: { profileId: string | null };
   hostname: string;
   port: number;
   username: string;

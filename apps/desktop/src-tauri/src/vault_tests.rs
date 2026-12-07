@@ -152,6 +152,7 @@ fn host() -> HostInput {
         label: "synthetic-server".into(),
         group_id: None,
         proxy_id: None,
+        teleport_assignment: None,
         hostname: "example.test".into(),
         port: 22,
         username: "test".into(),

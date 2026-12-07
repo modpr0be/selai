@@ -1,7 +1,11 @@
 //! In-memory profiles only: no real servers, OS credentials, or app data.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use selai_desktop_lib::{dto::HostInput, service::Services};
+use selai_desktop_lib::{
+    dto::{HostInput, TeleportAssignmentInput},
+    network_service::TeleportProfileInput,
+    service::Services,
+};
 use selai_domain::ErrorCode;
 use selai_secrets::{MemoryStore, SecretError};
 use std::sync::Arc;
@@ -13,6 +17,7 @@ fn input(label: &str) -> HostInput {
         label: label.into(),
         group_id: None,
         proxy_id: None,
+        teleport_assignment: None,
         hostname: "example.test".into(),
         port: 22,
         username: "deploy".into(),
@@ -132,4 +137,73 @@ fn moving_profiles_preserves_credentials_and_rejects_stale_or_invalid_moves() {
     assert!(services
         .host_move_group(&host.id, Some(&group.id), ungrouped.updated_at_ms)
         .is_err());
+}
+
+fn native_input(label: &str) -> HostInput {
+    HostInput {
+        auth_method: "auto".into(),
+        password: None,
+        ..input(label)
+    }
+}
+
+#[test]
+fn teleport_route_intents_survive_failed_edits_and_clear_explicitly() {
+    let services = Services::in_memory(Arc::new(MemoryStore::new())).expect("services");
+    let host = services
+        .host_save(native_input("Teleport node"))
+        .expect("host");
+    let profile = services
+        .teleport_profile_save(TeleportProfileInput {
+            id: None,
+            proxy: "proxy.example.com:443".into(),
+            cluster: "cluster.example.com".into(),
+            user: "deploy".into(),
+        })
+        .expect("profile");
+    let assigned = services
+        .host_save(HostInput {
+            id: Some(host.id.clone()),
+            expected_updated_at_ms: Some(host.updated_at_ms),
+            teleport_assignment: Some(TeleportAssignmentInput {
+                profile_id: Some(profile.id.clone()),
+            }),
+            ..native_input("Teleport node")
+        })
+        .expect("assign");
+    assert_eq!(
+        assigned.teleport_profile_id.as_deref(),
+        Some(profile.id.as_str())
+    );
+
+    // A stale update is refused and leaves the stored route alone.
+    let error = services
+        .host_save(HostInput {
+            id: Some(host.id.clone()),
+            expected_updated_at_ms: Some(0),
+            teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+            ..native_input("Teleport node")
+        })
+        .expect_err("stale update");
+    assert_eq!(error.code, ErrorCode::StorageConflict);
+    assert_eq!(
+        services
+            .host_get(&host.id)
+            .expect("host")
+            .teleport_profile_id
+            .as_deref(),
+        Some(profile.id.as_str())
+    );
+
+    // An explicit clear changes only the route.
+    let cleared = services
+        .host_save(HostInput {
+            id: Some(host.id.clone()),
+            expected_updated_at_ms: Some(assigned.updated_at_ms),
+            teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+            ..native_input("Teleport node")
+        })
+        .expect("clear");
+    assert_eq!(cleared.teleport_profile_id, None);
+    assert_eq!(cleared.username, "deploy");
 }

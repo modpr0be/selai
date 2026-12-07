@@ -6,11 +6,15 @@ import {
   hostRevealPassword,
   hostSave,
   sshKeyList,
+  teleportProfileList,
+  teleportProfileSave,
+  teleportStatus,
   type AuthMethod,
   type HostInput,
   type HostView,
   type GroupView,
   type SshKeyView,
+  type TeleportProfile,
 } from '../ipc';
 import { Field } from '../ui/Field';
 import { Drawer } from '../ui/Overlay';
@@ -27,6 +31,14 @@ interface Props {
   onManageKeys?: () => void;
   onManageProxies?: () => void;
   suspended?: boolean;
+}
+
+type RouteChoice = 'direct' | 'proxy' | 'teleport';
+
+interface TeleportDraft {
+  proxy: string;
+  cluster: string;
+  user: string;
 }
 
 interface FormState {
@@ -61,6 +73,12 @@ function initial(host: HostView | null): FormState {
   };
 }
 
+function initialRoute(host: HostView | null): RouteChoice {
+  if (host?.teleportProfileId) return 'teleport';
+  if (host?.proxyId) return 'proxy';
+  return 'direct';
+}
+
 /** Client-side checks for quick feedback. The Rust core validates again. */
 function validate(form: FormState): string | null {
   if (!form.label.trim()) return 'Label is required.';
@@ -72,6 +90,26 @@ function validate(form: FormState): string | null {
     return 'Choose an SSH key for key authentication.';
   }
   return null;
+}
+
+/** The stricter server-login rule a Teleport route applies in the core. */
+function teleportUsernameProblem(username: string): string | null {
+  const value = username.trim();
+  if (!value) return 'With Teleport, the SSH username is required.';
+  if ([...value].length > 128) return 'With Teleport, the SSH username can be at most 128 characters.';
+  if (value.startsWith('-')) return 'With Teleport, the SSH username cannot start with a dash.';
+  if (!/^[A-Za-z0-9._@-]+$/.test(value)) {
+    return 'With Teleport, the SSH username can use only letters, digits, and . _ @ -.';
+  }
+  return null;
+}
+
+function trimDraft(draft: TeleportDraft): TeleportDraft {
+  return { proxy: draft.proxy.trim(), cluster: draft.cluster.trim(), user: draft.user.trim() };
+}
+
+function sameDraft(a: TeleportDraft, b: TeleportDraft): boolean {
+  return a.proxy === b.proxy && a.cluster === b.cluster && a.user === b.user;
 }
 
 export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxies, suspended = false }: Props) {
@@ -87,11 +125,67 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
   const [keyError, setKeyError] = useState<string | null>(null);
   const [keysLoading, setKeysLoading] = useState(false);
   const [groups, setGroups] = useState<GroupView[]>([]);
-  const [proxyEnabled, setProxyEnabled] = useState(Boolean(host?.proxyId));
   const [proxies, setProxies] = useState<ProxyProfile[]>([]);
   const [proxyError, setProxyError] = useState<string | null>(null);
-  useEffect(() => { if (suspended || !proxyEnabled) return; let live = true; proxyList().then((rows) => { if (live) { setProxies(rows); setProxyError(null); } }).catch((e) => { if (live) setProxyError(describeError(e)); }); return () => { live = false; }; }, [suspended, proxyEnabled]);
+  const [route, setRoute] = useState<RouteChoice>(() => initialRoute(host));
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  // Teleport is default-off. The form reads the global toggle and the assigned
+  // profile directly rather than widening the drawer props.
+  const [teleportEnabled, setTeleportEnabled] = useState<boolean | null>(null);
+  const [teleportStatusError, setTeleportStatusError] = useState<string | null>(null);
+  const [teleportRouteError, setTeleportRouteError] = useState<string | null>(null);
+  const [teleportLoading, setTeleportLoading] = useState(false);
+  const [teleportReload, setTeleportReload] = useState(0);
+  const [teleportDraft, setTeleportDraft] = useState<TeleportDraft>({ proxy: '', cluster: '', user: '' });
+  const [loadedProfile, setLoadedProfile] = useState<TeleportProfile | null>(null);
+  // A profile created by a save that failed later is reused on retry when its
+  // normalized values are unchanged, so a retry never creates a second copy.
+  const [createdProfile, setCreatedProfile] = useState<TeleportProfile | null>(null);
 
+  useEffect(() => {
+    if (suspended || route !== 'proxy') return;
+    let live = true;
+    proxyList().then((rows) => { if (live) { setProxies(rows); setProxyError(null); } }).catch((e) => { if (live) setProxyError(describeError(e)); });
+    return () => { live = false; };
+  }, [suspended, route]);
+
+  useEffect(() => {
+    if (suspended) return;
+    let live = true;
+    setTeleportLoading(true);
+    setTeleportStatusError(null);
+    setTeleportRouteError(null);
+    teleportStatus()
+      .then((status) => { if (live) setTeleportEnabled(status.enabled); })
+      .catch((err) => {
+        if (!live) return;
+        setTeleportEnabled(false);
+        setTeleportStatusError(describeError(err));
+      });
+    teleportProfileList()
+      .then((rows) => {
+        if (!live) return;
+        if (!host?.teleportProfileId) {
+          setLoadedProfile(null);
+          return;
+        }
+        const assigned = rows.find((profile) => profile.id === host.teleportProfileId);
+        if (!assigned) {
+          setLoadedProfile(null);
+          setTeleportRouteError("This host's Teleport profile was not found. The route stays as saved until you choose another route.");
+          return;
+        }
+        setLoadedProfile(assigned);
+        setTeleportDraft({ proxy: assigned.proxy, cluster: assigned.cluster, user: assigned.user });
+      })
+      .catch((err) => {
+        if (!live) return;
+        setLoadedProfile(null);
+        setTeleportRouteError(`Could not load this host's Teleport profile: ${describeError(err)}. The route stays as saved.`);
+      })
+      .finally(() => { if (live) setTeleportLoading(false); });
+    return () => { live = false; };
+  }, [suspended, host?.teleportProfileId, teleportReload]);
 
   useEffect(() => {
     if (suspended || form.authMethod !== 'private_key') return;
@@ -123,33 +217,97 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
   const set = (key: keyof FormState) => (value: string) =>
     setForm((prev) => ({ ...prev, [key]: value }));
 
+  const routeLocked = teleportRouteError !== null;
+  const teleportEditing = route === 'teleport' && teleportEnabled === true && !routeLocked;
+  const draftChanged = loadedProfile !== null && !sameDraft(trimDraft(teleportDraft), loadedProfile);
+
+  function chooseRoute(value: RouteChoice) {
+    if (value === route) return;
+    setRoute(value);
+    if (value === 'teleport') {
+      setAuthNotice(null);
+      if (form.authMethod === 'password' || form.authMethod === 'private_key') {
+        setForm((previous) => ({ ...previous, authMethod: 'auto', privateKeyPath: '' }));
+        setAuthNotice('Authentication changed to Automatic (system OpenSSH). Teleport cannot use a saved password or vault key.');
+      }
+    } else {
+      setAuthNotice(null);
+    }
+  }
+
+  function routeProblem(): string | null {
+    if (route === 'proxy' && !form.proxyId) return 'Choose a proxy profile or pick another route.';
+    if (route !== 'teleport') return null;
+    const usernameProblem = teleportUsernameProblem(form.username);
+    if (usernameProblem) return usernameProblem;
+    if (!teleportEditing) return null;
+    if (!teleportDraft.proxy.trim()) return 'Enter the Teleport proxy address, for example teleport.example.com:443.';
+    if (!teleportDraft.cluster.trim()) return 'Enter the Teleport cluster name.';
+    if (!teleportDraft.user.trim()) return 'Enter your Teleport account name.';
+    return null;
+  }
+
   async function save(connect: boolean) {
-    if (proxyEnabled && !form.proxyId) { setError('Choose a proxy profile or disable the proxy.'); return; }
     const problem = validate(form);
     if (problem) {
       setError(problem);
       return;
     }
-    const input: HostInput = {
-      proxyId: proxyEnabled ? form.proxyId : null,
-      id: host?.id,
-      expectedUpdatedAtMs: host?.updatedAtMs,
-      label: form.label.trim(),
-      groupId: form.groupId || null,
-      hostname: form.hostname.trim(),
-      port: Number(form.port),
-      username: form.username.trim(),
-      authMethod: form.authMethod,
-      privateKeyPath: form.authMethod !== 'password' && form.privateKeyPath.trim() ? form.privateKeyPath.trim() : null,
-      connectTimeoutSeconds: Number(form.connectTimeoutSeconds),
-      keepAliveSeconds: Number(form.keepAliveSeconds),
-      terminalType: form.terminalType.trim(),
-      notes: form.notes.trim() ? form.notes : null,
-      password: form.authMethod === 'password' && password ? password : undefined,
-      keyPassphrase: form.authMethod === 'private_key' && passphrase ? passphrase : undefined,
-    };
+    const routeFailure = routeProblem();
+    if (routeFailure) {
+      setError(routeFailure);
+      return;
+    }
     setBusy(true);
     try {
+      let assignment: HostInput['teleportAssignment'];
+      if (!routeLocked) {
+        if (route === 'teleport') {
+          if (teleportEnabled === true) {
+            const draft = trimDraft(teleportDraft);
+            const unchanged = loadedProfile !== null && sameDraft(draft, loadedProfile);
+            if (!unchanged) {
+              const reusable = createdProfile !== null && sameDraft(draft, createdProfile);
+              let profile = createdProfile;
+              if (!reusable) {
+                try {
+                  profile = await teleportProfileSave(draft);
+                } catch (err) {
+                  setError(`Could not save the Teleport profile: ${describeError(err)}. The host was not saved.`);
+                  return;
+                }
+                setCreatedProfile(profile);
+              }
+              if (!profile) {
+                setError('Could not save the Teleport profile. The host was not saved.');
+                return;
+              }
+              assignment = { profileId: profile.id };
+            }
+          }
+        } else if (host?.teleportProfileId) {
+          assignment = { profileId: null };
+        }
+      }
+      const input: HostInput = {
+        proxyId: route === 'proxy' ? form.proxyId : null,
+        id: host?.id,
+        expectedUpdatedAtMs: host?.updatedAtMs,
+        label: form.label.trim(),
+        groupId: form.groupId || null,
+        hostname: form.hostname.trim(),
+        port: Number(form.port),
+        username: form.username.trim(),
+        authMethod: form.authMethod,
+        privateKeyPath: form.authMethod !== 'password' && form.privateKeyPath.trim() ? form.privateKeyPath.trim() : null,
+        connectTimeoutSeconds: Number(form.connectTimeoutSeconds),
+        keepAliveSeconds: Number(form.keepAliveSeconds),
+        terminalType: form.terminalType.trim(),
+        notes: form.notes.trim() ? form.notes : null,
+        password: form.authMethod === 'password' && password ? password : undefined,
+        keyPassphrase: form.authMethod === 'private_key' && passphrase ? passphrase : undefined,
+      };
+      if (assignment !== undefined) input.teleportAssignment = assignment;
       const saved = await hostSave(input);
       setPassword('');
       setPassphrase('');
@@ -166,9 +324,17 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
     void save(false);
   }
 
-  const hasSavedPassword = host?.authMethod === 'password' && host.credentialConfigured;
+  const hasSavedPassword = form.authMethod === 'password' && Boolean(host?.credentialConfigured);
   const savedPlaceholder = hasSavedPassword ? '•••• saved (leave blank to keep)' : '';
   const formId = 'host-form';
+
+  const routeOptions: Array<{ value: RouteChoice; label: string; hint: string }> = [
+    { value: 'direct', label: 'Direct', hint: 'Connect straight to the server.' },
+    { value: 'proxy', label: 'Proxy', hint: 'HTTP CONNECT or SOCKS5 profile.' },
+  ];
+  if (teleportEnabled === true || host?.teleportProfileId || route === 'teleport') {
+    routeOptions.push({ value: 'teleport', label: 'Teleport', hint: 'Through a Teleport proxy (tsh).' });
+  }
 
   // Keep the draft in component state while the operator visits SSH Keys.
   if (suspended) return null;
@@ -226,38 +392,115 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
 
         <div className="form-section">
           <h3>Connection route</h3>
-          <label className="check"><input type="checkbox" checked={proxyEnabled} onChange={(e) => setProxyEnabled(e.target.checked)} />Connect through a proxy</label>{proxyEnabled && <>
-            <Field label="Proxy profile" hint="Used by terminal, AI Assistant, SFTP, and port forwarding."><ThemedSelect label="Proxy profile" value={form.proxyId} options={[{ value: '', label: 'Choose proxy' }, ...proxies.map((proxy) => ({ value: proxy.id, label: `${proxy.name} / ${proxy.kind === 'http' ? 'HTTP CONNECT' : 'SOCKS5'}` }))]} onChange={(value) => set('proxyId')(value)} /></Field>
-            {proxyError && <p role="alert" className="banner" data-tone="danger">{proxyError}</p>}
-            {onManageProxies && <button type="button" className="btn btn-sm" onClick={onManageProxies}>{proxies.length ? 'Manage proxies' : 'Add a proxy'}<ChevronIcon size={14} /></button>}
-          </>}
-        </div><div className="form-section"><h3>Credentials</h3>
-          <label className="field">
-            Username
+          <fieldset className="mode-picker">
+            <legend>Connection route</legend>
+            {routeOptions.map((option) => (
+              <label key={option.value} data-selected={route === option.value}>
+                <input
+                  type="radio"
+                  name="connection-route"
+                  value={option.value}
+                  checked={route === option.value}
+                  disabled={routeLocked}
+                  onChange={() => chooseRoute(option.value)}
+                />
+                <strong>{option.label}</strong>
+                <span>{option.hint}</span>
+              </label>
+            ))}
+          </fieldset>
+          {teleportStatusError && (
+            <p className="hint" role="status">
+              Teleport status is unavailable: {teleportStatusError} Teleport is treated as off.
+            </p>
+          )}
+          {teleportRouteError && (
+            <p role="alert" className="banner" data-tone="danger">
+              {teleportRouteError}{' '}
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={teleportLoading}
+                onClick={() => setTeleportReload((value) => value + 1)}
+              >
+                {teleportLoading ? 'Retrying…' : 'Retry'}
+              </button>
+            </p>
+          )}
+          {route === 'proxy' && (
+            <>
+              <Field label="Proxy profile" hint="Used by terminal, AI Assistant, SFTP, and port forwarding."><ThemedSelect label="Proxy profile" value={form.proxyId} options={[{ value: '', label: 'Choose proxy' }, ...proxies.map((proxy) => ({ value: proxy.id, label: `${proxy.name} / ${proxy.kind === 'http' ? 'HTTP CONNECT' : 'SOCKS5'}` }))]} onChange={(value) => set('proxyId')(value)} /></Field>
+              {proxyError && <p role="alert" className="banner" data-tone="danger">{proxyError}</p>}
+              {onManageProxies && <button type="button" className="btn btn-sm" onClick={onManageProxies}>{proxies.length ? 'Manage proxies' : 'Add a proxy'}<ChevronIcon size={14} /></button>}
+            </>
+          )}
+          {route === 'teleport' && teleportEnabled !== true && (
+            <div className="field">
+              <p className="hint">
+                {loadedProfile ? `${loadedProfile.proxy} · ${loadedProfile.cluster}` : teleportLoading ? 'Loading the Teleport profile…' : 'Teleport profile unavailable.'}
+              </p>
+              {teleportEnabled === false && (
+                <p className="banner" data-tone="warning" role="status">
+                  SSH via Teleport is turned off in Settings, so this host cannot connect. Saving keeps this route.
+                </p>
+              )}
+            </div>
+          )}
+          {route === 'teleport' && teleportEnabled === true && (
+            <>
+              <Field label="Teleport proxy" hint="The proxy from tsh login. Include the port.">
+                <input value={teleportDraft.proxy} placeholder="teleport.example.com:443" disabled={routeLocked || busy} onChange={(e) => setTeleportDraft({ ...teleportDraft, proxy: e.target.value })} />
+              </Field>
+              <Field label="Cluster" hint="The cluster name tsh signed in to.">
+                <input value={teleportDraft.cluster} placeholder="teleport.example.com" disabled={routeLocked || busy} onChange={(e) => setTeleportDraft({ ...teleportDraft, cluster: e.target.value })} />
+              </Field>
+              <Field label="Teleport account" hint="For reference only. Selai uses the account signed in to tsh, and logs in to the server with the SSH username under Credentials.">
+                <input value={teleportDraft.user} placeholder="alice" disabled={routeLocked || busy} onChange={(e) => setTeleportDraft({ ...teleportDraft, user: e.target.value })} />
+              </Field>
+              {draftChanged && !routeLocked && (
+                <p className="hint">
+                  Saving creates a separate Teleport profile for this host. Other hosts that use the current profile keep their settings.
+                </p>
+              )}
+            </>
+          )}
+        </div>
+        <div className="form-section"><h3>Credentials</h3>
+          <Field label="Username" hint={route === 'teleport' ? 'The login on the server. Your Teleport role must allow it, and it can use only letters, digits, and . _ @ -.' : undefined}>
             <input value={form.username} placeholder="root" onChange={(e) => set('username')(e.target.value)} />
-          </label>
+          </Field>
           <div className="field">
             <span id="auth-method">Authentication</span>
             <div className="segmented" role="group" aria-labelledby="auth-method">
               <button
                 type="button"
                 aria-pressed={form.authMethod === 'password'}
-                onClick={() => set('authMethod')('password')}
+                disabled={route === 'teleport'}
+                aria-describedby={route === 'teleport' ? 'teleport-auth-hint' : undefined}
+                onClick={() => { setAuthNotice(null); set('authMethod')('password'); }}
               >
                 Password
               </button>
               <button
                 type="button"
                 aria-pressed={form.authMethod === 'private_key'}
-                onClick={() => set('authMethod')('private_key')}
+                disabled={route === 'teleport'}
+                aria-describedby={route === 'teleport' ? 'teleport-auth-hint' : undefined}
+                onClick={() => { setAuthNotice(null); set('authMethod')('private_key'); }}
               >
                 Private key
               </button>
             </div>
+            {route === 'teleport' && (
+              <p className="hint" id="teleport-auth-hint">
+                Teleport uses system OpenSSH. Choose Automatic or another OpenSSH method; a saved password or vault key cannot be used.
+              </p>
+            )}
+            {authNotice && <p className="hint" role="status">{authNotice}</p>}
           </div>
           <Field label="Additional authentication methods">
             <ThemedSelect label="Additional authentication methods" value={['password', 'private_key'].includes(form.authMethod) ? '' : form.authMethod}
-              onChange={(value) => { if (value) { setForm((previous) => ({ ...previous, authMethod: value as AuthMethod, privateKeyPath: '' })); } }}
+              onChange={(value) => { setAuthNotice(null); if (value) { setForm((previous) => ({ ...previous, authMethod: value as AuthMethod, privateKeyPath: '' })); } }}
               options={[{ value: '', label: 'Password or private key above' },
                 { value: 'auto', label: 'Automatic / multi-factor (OpenSSH)' },
                 { value: 'keyboard_interactive', label: 'Keyboard-interactive / OTP' },

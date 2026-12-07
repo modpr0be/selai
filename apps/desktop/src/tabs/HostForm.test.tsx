@@ -11,6 +11,8 @@ beforeEach(() => {
   id: 'key1', name: 'Work key', algorithm: 'ssh-ed25519', publicKey: 'ssh-ed25519 AAAA',
   fingerprintSha256: 'SHA256:example', createdAtMs: 1,
 }]);
+  vi.spyOn(ipc, 'teleportStatus').mockResolvedValue({ enabled: false } as ipc.TeleportStatus);
+  vi.spyOn(ipc, 'teleportProfileList').mockResolvedValue([]);
 });
 
 function fill(label: string, value: string) {
@@ -110,6 +112,7 @@ describe('HostForm', () => {
       id: '6f1c2c1e-0b8e-4c2a-9a55-3d2f1a7b9c10',
       label: 'web',
       groupId: null,
+      teleportProfileId: null,
       hostname: 'web.example.com',
       port: 22,
       username: 'deploy',
@@ -139,4 +142,360 @@ it('saves agent authentication without retaining a password from the previous se
   chooseSelectValue('Additional authentication methods', 'agent');
   fireEvent.click(screen.getByRole('button', { name: 'Save' }));
   await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ authMethod: 'agent', password: undefined, keyPassphrase: undefined, privateKeyPath: null })));
+});
+
+function teleportProfile(overrides: Partial<ipc.TeleportProfile> = {}): ipc.TeleportProfile {
+  return {
+    id: 'tp-1',
+    proxy: 'teleport.example.com:443',
+    cluster: 'teleport.example.com',
+    user: 'alice',
+    ...overrides,
+  };
+}
+
+function teleportHost(overrides: Partial<ipc.HostView> = {}): ipc.HostView {
+  return {
+    id: 'tp-host',
+    label: 'Teleport node',
+    groupId: null,
+    teleportProfileId: 'tp-1',
+    hostname: 'node.cluster.invalid',
+    port: 22,
+    username: 'alice',
+    authMethod: 'auto',
+    privateKeyPath: null,
+    connectTimeoutSeconds: 15,
+    keepAliveSeconds: 30,
+    terminalType: 'xterm-256color',
+    notes: null,
+    credentialConfigured: false,
+    updatedAtMs: 1,
+    lastConnectedAtMs: null,
+    archived: false,
+    kind: 'ssh',
+    ...overrides,
+  };
+}
+
+function enableTeleport(profiles: ipc.TeleportProfile[] = [teleportProfile()]) {
+  vi.mocked(ipc.teleportStatus).mockResolvedValue({ enabled: true } as ipc.TeleportStatus);
+  vi.mocked(ipc.teleportProfileList).mockResolvedValue(profiles);
+}
+
+function fillTeleportFields(proxy = 'teleport.example.com:443', cluster = 'teleport.example.com', account = 'alice') {
+  fill('Teleport proxy', proxy);
+  fill('Cluster', cluster);
+  fill('Teleport account', account);
+}
+
+describe('Teleport route editing', () => {
+  it('offers three native radios that stay mutually exclusive', async () => {
+    enableTeleport();
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    await screen.findByRole('radio', { name: /^Teleport/ });
+    const radios = screen.getAllByRole('radio');
+    expect(radios.map((radio) => (radio as HTMLInputElement).value)).toEqual(['direct', 'proxy', 'teleport']);
+    for (const radio of radios) {
+      expect(radio).toHaveAttribute('name', 'connection-route');
+    }
+    expect(radios.filter((radio) => (radio as HTMLInputElement).checked)).toHaveLength(1);
+    fireEvent.click(radios[2]!);
+    expect((radios[2] as HTMLInputElement).checked).toBe(true);
+    expect((radios[0] as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByLabelText('Teleport proxy')).not.toHaveFocus();
+  });
+
+  it('hides Teleport while the global toggle is off and no route is assigned', async () => {
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    await screen.findByRole('radio', { name: /^Direct/ });
+    expect(screen.queryByRole('radio', { name: /^Teleport/ })).not.toBeInTheDocument();
+  });
+
+  it('keeps a disabled Teleport route selected, shows its summary, and omits the intent', async () => {
+    vi.mocked(ipc.teleportProfileList).mockResolvedValue([teleportProfile()]);
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost());
+    render(<HostForm host={teleportHost()} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    const teleport = await screen.findByRole('radio', { name: /^Teleport/ });
+    expect(teleport).toBeChecked();
+    expect(await screen.findByText('teleport.example.com:443 · teleport.example.com')).toBeInTheDocument();
+    expect(screen.getByText(/turned off in Settings/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    const input = save.mock.calls[0]![0] as ipc.HostInput;
+    expect(input).not.toHaveProperty('teleportAssignment');
+    expect(input.proxyId).toBeNull();
+  });
+
+  it('switches password authentication to automatic and announces it', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue({} as ipc.HostView);
+    vi.spyOn(ipc, 'teleportProfileSave').mockResolvedValue(teleportProfile());
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'Web');
+    fill('Host name or IP', 'node.cluster.invalid');
+    fill('Username', 'alice');
+    fill('Password', 'typed-before-teleport');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Authentication changed to Automatic');
+    expect(screen.getByRole('button', { name: 'Password' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Private key' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Password' })).toHaveAttribute('aria-describedby', 'teleport-auth-hint');
+    fillTeleportFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      authMethod: 'auto',
+      password: undefined,
+      keyPassphrase: undefined,
+    })));
+  });
+
+  it('clears a vault private-key path when Teleport switches auth to automatic', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost({ teleportProfileId: 'tp-new' }));
+    vi.spyOn(ipc, 'teleportProfileSave').mockResolvedValue(teleportProfile({ id: 'tp-new' }));
+    const host = teleportHost({
+      id: 'vault-key-host',
+      teleportProfileId: null,
+      authMethod: 'private_key',
+      privateKeyPath: 'vault://key:unit-test',
+    });
+    render(<HostForm host={host} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    fillTeleportFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      authMethod: 'auto',
+      privateKeyPath: null,
+    })));
+  });
+
+  it('preserves an already-native authentication method when Teleport is selected', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue({} as ipc.HostView);
+    vi.spyOn(ipc, 'teleportProfileSave').mockResolvedValue(teleportProfile());
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'Web');
+    fill('Host name or IP', 'node.cluster.invalid');
+    fill('Username', 'alice');
+    chooseSelectValue('Additional authentication methods', 'agent');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    fillTeleportFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ authMethod: 'agent' })));
+  });
+
+  it('requires the proxy, cluster, account, and a Teleport-safe SSH username', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave');
+    const profileSave = vi.spyOn(ipc, 'teleportProfileSave');
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'Web');
+    fill('Host name or IP', 'node.cluster.invalid');
+    fill('Username', 'alice');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter the Teleport proxy address');
+    expect(save).not.toHaveBeenCalled();
+    expect(profileSave).not.toHaveBeenCalled();
+    fill('Teleport proxy', 'teleport.example.com:443');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter the Teleport cluster name');
+    fill('Cluster', 'teleport.example.com');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter your Teleport account name');
+    fill('Teleport account', 'alice');
+    fill('Username', 'alice/bob');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('letters, digits');
+    expect(save).not.toHaveBeenCalled();
+    expect(profileSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps unchanged values on the existing profile without an assignment', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost());
+    const profileSave = vi.spyOn(ipc, 'teleportProfileSave');
+    render(<HostForm host={teleportHost()} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    await screen.findByDisplayValue('teleport.example.com:443');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(profileSave).not.toHaveBeenCalled();
+    expect(save.mock.calls[0]![0]).not.toHaveProperty('teleportAssignment');
+  });
+
+  it('copies changed values into a new profile without sending the existing ID', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost({ teleportProfileId: 'tp-2' }));
+    const profileSave = vi.spyOn(ipc, 'teleportProfileSave').mockResolvedValue(teleportProfile({ id: 'tp-2', cluster: 'other.example.com' }));
+    render(<HostForm host={teleportHost()} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    await screen.findByDisplayValue('teleport.example.com:443');
+    fill('Cluster', 'other.example.com');
+    expect(await screen.findByText(/creates a separate Teleport profile/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(profileSave).toHaveBeenCalledWith({
+      proxy: 'teleport.example.com:443',
+      cluster: 'other.example.com',
+      user: 'alice',
+    });
+    expect(profileSave.mock.calls[0]![0]).not.toHaveProperty('id');
+    expect(save.mock.calls[0]![0]).toMatchObject({ teleportAssignment: { profileId: 'tp-2' } });
+  });
+
+  it('treats whitespace-only and reverted edits as unchanged', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost());
+    const profileSave = vi.spyOn(ipc, 'teleportProfileSave');
+    render(<HostForm host={teleportHost()} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    await screen.findByDisplayValue('teleport.example.com:443');
+    fill('Teleport proxy', '  teleport.example.com:443  ');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(profileSave).not.toHaveBeenCalled();
+    fill('Cluster', 'other.example.com');
+    fill('Cluster', 'teleport.example.com');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(profileSave).not.toHaveBeenCalled();
+  });
+
+  it('sends an explicit clear when a Teleport host switches to Direct', async () => {
+    vi.mocked(ipc.teleportProfileList).mockResolvedValue([teleportProfile()]);
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost({ teleportProfileId: null }));
+    render(<HostForm host={teleportHost()} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('radio', { name: /^Direct/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0]![0]).toMatchObject({
+      proxyId: null,
+      teleportAssignment: { profileId: null },
+    });
+  });
+
+  it('treats a failed status check as Teleport off and omits the assignment', async () => {
+    vi.mocked(ipc.teleportStatus).mockRejectedValue(new Error('status unavailable'));
+    vi.mocked(ipc.teleportProfileList).mockResolvedValue([teleportProfile()]);
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost());
+    render(<HostForm host={teleportHost()} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    expect(await screen.findByText(/Teleport status is unavailable/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('Teleport proxy')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0]![0]).not.toHaveProperty('teleportAssignment');
+  });
+
+  it('disables route controls and still saves other fields when the profile list fails', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue({ enabled: true } as ipc.TeleportStatus);
+    vi.mocked(ipc.teleportProfileList).mockRejectedValueOnce(new Error('profile list unavailable')).mockResolvedValue([]);
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue({} as ipc.HostView);
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this host\'s Teleport profile');
+    for (const radio of screen.getAllByRole('radio')) {
+      expect(radio).toBeDisabled();
+    }
+    fill('Label', 'Web');
+    fill('Host name or IP', 'example.test');
+    fill('Username', 'ops');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0]![0]).not.toHaveProperty('teleportAssignment');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByText(/Could not load this host's Teleport profile/)).not.toBeInTheDocument());
+    expect(screen.getAllByRole('radio').every((radio) => !(radio as HTMLInputElement).disabled)).toBe(true);
+  });
+
+  it('disables route controls when the assigned profile is missing', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue({ enabled: true } as ipc.TeleportStatus);
+    vi.mocked(ipc.teleportProfileList).mockResolvedValue([]);
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost());
+    render(<HostForm host={teleportHost()} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('was not found');
+    for (const radio of screen.getAllByRole('radio')) {
+      expect(radio).toBeDisabled();
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0]![0]).not.toHaveProperty('teleportAssignment');
+  });
+
+  it('reports a profile-save failure without saving the host', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave');
+    const onSaved = vi.fn();
+    vi.spyOn(ipc, 'teleportProfileSave').mockRejectedValue(new Error('profile write failed'));
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={onSaved} />);
+    fill('Label', 'Web');
+    fill('Host name or IP', 'node.cluster.invalid');
+    fill('Username', 'alice');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    fillTeleportFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not save the Teleport profile: .*profile write failed.*The host was not saved\./);
+    expect(save).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it('reuses a created profile after a failed host save and keeps the call order', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave')
+      .mockRejectedValueOnce(new Error('host save failed'))
+      .mockResolvedValue(teleportHost({ teleportProfileId: 'tp-new' }));
+    const profileSave = vi.spyOn(ipc, 'teleportProfileSave').mockResolvedValue(teleportProfile({ id: 'tp-new' }));
+    const onSaved = vi.fn();
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={onSaved} />);
+    fill('Label', 'Web');
+    fill('Host name or IP', 'node.cluster.invalid');
+    fill('Username', 'alice');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    fillTeleportFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('host save failed'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(expect.anything(), false));
+    expect(profileSave).toHaveBeenCalledTimes(1);
+    expect(profileSave.mock.invocationCallOrder[0]).toBeLessThan(save.mock.invocationCallOrder[0]!);
+    expect(save.mock.calls[1]![0]).toMatchObject({ teleportAssignment: { profileId: 'tp-new' } });
+  });
+
+  it('disables both save buttons while the profile save is pending', async () => {
+    enableTeleport();
+    let release: (profile: ipc.TeleportProfile) => void = () => {};
+    vi.spyOn(ipc, 'teleportProfileSave').mockImplementation(() => new Promise((resolve) => {
+      release = resolve;
+    }));
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue({} as ipc.HostView);
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'Web');
+    fill('Host name or IP', 'node.cluster.invalid');
+    fill('Username', 'alice');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    fillTeleportFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Saving…' })).toBeDisabled());
+    expect(screen.getByRole('button', { name: 'Save & connect' })).toBeDisabled();
+    release(teleportProfile({ id: 'tp-new' }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+  });
+
+  it('creates a profile and saves the host for Save & connect in that order', async () => {
+    enableTeleport();
+    const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(teleportHost({ teleportProfileId: 'tp-new' }));
+    const profileSave = vi.spyOn(ipc, 'teleportProfileSave').mockResolvedValue(teleportProfile({ id: 'tp-new' }));
+    const onSaved = vi.fn();
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={onSaved} />);
+    fill('Label', 'Web');
+    fill('Host name or IP', 'node.cluster.invalid');
+    fill('Username', 'alice');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    fillTeleportFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Save & connect' }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(expect.anything(), true));
+    expect(profileSave.mock.invocationCallOrder[0]).toBeLessThan(save.mock.invocationCallOrder[0]!);
+    expect(save.mock.calls[0]![0]).toMatchObject({
+      proxyId: null,
+      teleportAssignment: { profileId: 'tp-new' },
+    });
+  });
 });

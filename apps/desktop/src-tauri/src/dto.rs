@@ -68,6 +68,9 @@ pub struct HostView {
     pub label: String,
     pub group_id: Option<String>,
     pub proxy_id: Option<String>,
+    /// The assigned `kind='teleport'` network profile. The assignment row holds
+    /// either a proxy or a Teleport route, so at most one of the two is set.
+    pub teleport_profile_id: Option<String>,
     pub hostname: String,
     pub port: u16,
     pub username: String,
@@ -98,6 +101,7 @@ impl From<HostRecord> for HostView {
             },
             group_id: h.group_id.map(|g| g.to_string()),
             proxy_id: None,
+            teleport_profile_id: None,
             hostname: h.hostname,
             port: h.port,
             username: h.username,
@@ -135,6 +139,58 @@ impl From<GroupRecord> for GroupView {
     }
 }
 
+/// Explicit connection-route intent for a host write. The whole object is
+/// optional: `None` preserves the stored route. A present object must carry
+/// `profileId`, where a profile ID selects Teleport and `null` clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeleportAssignmentInput {
+    pub profile_id: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for TeleportAssignmentInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+
+        struct AssignmentVisitor;
+        impl<'de> Visitor<'de> for AssignmentVisitor {
+            type Value = TeleportAssignmentInput;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a Teleport assignment object with a profileId field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut present = false;
+                let mut profile_id = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "profileId" {
+                        if present {
+                            return Err(A::Error::duplicate_field("profileId"));
+                        }
+                        present = true;
+                        profile_id = map.next_value::<Option<String>>()?;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                if !present {
+                    // A present but empty object is malformed, not a clear.
+                    return Err(A::Error::missing_field("profileId"));
+                }
+                Ok(TeleportAssignmentInput { profile_id })
+            }
+        }
+
+        deserializer.deserialize_map(AssignmentVisitor)
+    }
+}
+
 /// Create or update request. Secrets are not returned in host metadata. Viewing
 /// a saved SSH password requires the separate, explicit reveal command.
 #[derive(Deserialize)]
@@ -146,6 +202,9 @@ pub struct HostInput {
     pub group_id: Option<String>,
     #[serde(default)]
     pub proxy_id: Option<String>,
+    /// `None` keeps the stored route; see `TeleportAssignmentInput`.
+    #[serde(default)]
+    pub teleport_assignment: Option<TeleportAssignmentInput>,
     pub hostname: String,
     pub port: u32,
     pub username: String,
@@ -281,6 +340,7 @@ mod tests {
             label: "web".into(),
             group_id: None,
             proxy_id: None,
+            teleport_profile_id: None,
             hostname: "h".into(),
             port: 22,
             username: "u".into(),
@@ -303,6 +363,7 @@ mod tests {
             "authMethod",
             "keepAliveSeconds",
             "updatedAtMs",
+            "teleportProfileId",
         ] {
             assert!(json.get(key).is_some(), "missing {key}");
         }

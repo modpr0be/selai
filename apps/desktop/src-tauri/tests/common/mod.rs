@@ -124,10 +124,20 @@ pub struct Harness {
 }
 
 pub fn harness() -> Harness {
+    harness_after(|_| {})
+}
+
+/// Like `harness`, but lets a test seed the database (for example a settings
+/// row) before `Services::open` reads it.
+pub fn harness_after(prepare: impl FnOnce(&mut selai_storage::Database)) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     // The SSH user writes marker files here, so the directory must be writable by it.
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).expect("chmod");
     let db_path = dir.path().join("selai.sqlite3");
+    {
+        let mut database = selai_storage::Database::open(&db_path).expect("database");
+        prepare(&mut database);
+    }
     let store = Arc::new(MemoryStore::new());
     let llm = selai_llm::LlmClient::new(selai_llm::ClientOptions {
         use_system_proxy: false,
@@ -152,6 +162,7 @@ pub fn password_host(label: &str, port: u16) -> HostInput {
         label: label.to_owned(),
         group_id: None,
         proxy_id: None,
+        teleport_assignment: None,
         hostname: "127.0.0.1".to_owned(),
         port: u32::from(port),
         username: USER.to_owned(),

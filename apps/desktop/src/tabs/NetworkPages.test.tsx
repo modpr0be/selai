@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as ipc from '../ipc';
 import { ProxiesPage } from './ProxiesPage';
 import { chooseSelectValue } from '../ui/selectTestUtils';
 import { ForwardingPage } from './ForwardingPage';
@@ -37,6 +38,7 @@ const host = {
   privateKeyPath: null,
   groupId: null,
   proxyId: null,
+  teleportProfileId: null,
   connectTimeoutSeconds: 15,
   keepAliveSeconds: 30,
   terminalType: 'xterm-256color',
@@ -58,9 +60,13 @@ vi.mock('../ipc', () => ({
   hostSave: api.hostSave,
   hostForgetSudoPassword: vi.fn(),
   hostRevealPassword: vi.fn(),
+  teleportStatus: vi.fn(async () => ({ enabled: false })),
+  teleportProfileList: vi.fn(async () => []),
+  teleportProfileSave: vi.fn(),
 }));
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(ipc.teleportStatus).mockResolvedValue({ enabled: false } as ipc.TeleportStatus);
   api.transferCancel.mockResolvedValue(undefined);
   api.transferClear.mockResolvedValue([]);
   api.forwardStop.mockResolvedValue(undefined);
@@ -162,7 +168,7 @@ describe('network management flows', () => {
     ]);
     api.hostSave.mockResolvedValue({ ...host, proxyId: 'proxy-1' });
     render(<HostForm host={host} onCancel={vi.fn()} onSaved={vi.fn()} />);
-    fireEvent.click(screen.getByLabelText('Connect through a proxy'));
+    fireEvent.click(await screen.findByRole('radio', { name: /^Proxy/ }));
     await screen.findByRole('combobox', { name: 'Proxy profile' });
     chooseSelectValue('Proxy profile', 'proxy-1');
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -176,6 +182,47 @@ describe('network management flows', () => {
         }),
       ),
     );
+  });
+  it('switches a proxy profile to Teleport with a null proxy and a new profile', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue({ enabled: true } as ipc.TeleportStatus);
+    vi.mocked(ipc.teleportProfileSave).mockResolvedValue({
+      id: 'tp-1',
+      proxy: 'teleport.example.com:443',
+      cluster: 'teleport.example.com',
+      user: 'alice',
+    });
+    const throughProxy = { ...host, proxyId: 'proxy-1' };
+    api.proxyList.mockResolvedValue([
+      {
+        id: 'proxy-1',
+        name: 'Office gateway',
+        kind: 'http',
+        hostname: '127.0.0.1',
+        port: 8080,
+        username: null,
+        passwordConfigured: false,
+      },
+    ]);
+    api.hostSave.mockResolvedValue({ ...throughProxy, proxyId: null, teleportProfileId: 'tp-1' });
+    render(<HostForm host={throughProxy} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    fireEvent.change(screen.getByLabelText('Teleport proxy'), { target: { value: 'teleport.example.com:443' } });
+    fireEvent.change(screen.getByLabelText('Cluster'), { target: { value: 'teleport.example.com' } });
+    fireEvent.change(screen.getByLabelText('Teleport account'), { target: { value: 'alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(api.hostSave).toHaveBeenCalledWith(
+        expect.objectContaining({
+          proxyId: null,
+          teleportAssignment: { profileId: 'tp-1' },
+        }),
+      ),
+    );
+    expect(ipc.teleportProfileSave).toHaveBeenCalledWith({
+      proxy: 'teleport.example.com:443',
+      cluster: 'teleport.example.com',
+      user: 'alice',
+    });
   });
   it('creates a dynamic tunnel without a destination and renders start/stop updates', async () => {
     api.forwardSave.mockImplementation(async (profile) => ({
