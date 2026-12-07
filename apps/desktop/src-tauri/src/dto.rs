@@ -81,6 +81,10 @@ pub struct HostView {
     pub terminal_type: String,
     pub notes: Option<String>,
     pub credential_configured: bool,
+    /// Whether a password secret is stored for this SSH host. Unlike
+    /// `credential_configured`, this ignores the active authentication method,
+    /// so the editor can offer a real saved password after switching back.
+    pub password_configured: bool,
     pub updated_at_ms: i64,
     pub last_connected_at_ms: Option<i64>,
     pub archived: bool,
@@ -112,6 +116,7 @@ impl From<HostRecord> for HostView {
             terminal_type: h.terminal_type,
             notes: h.notes,
             credential_configured: h.credential_configured,
+            password_configured: false,
             updated_at_ms: h.updated_at_ms,
             last_connected_at_ms: h.last_connected_at_ms,
             archived: h.archived_at_ms.is_some(),
@@ -351,6 +356,7 @@ mod tests {
             terminal_type: "xterm-256color".into(),
             notes: None,
             credential_configured: true,
+            password_configured: true,
             updated_at_ms: 1,
             last_connected_at_ms: None,
             archived: false,
@@ -360,6 +366,7 @@ mod tests {
         let json = serde_json::to_value(&view).expect("json");
         for key in [
             "credentialConfigured",
+            "passwordConfigured",
             "authMethod",
             "keepAliveSeconds",
             "updatedAtMs",

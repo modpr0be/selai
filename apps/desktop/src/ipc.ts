@@ -182,6 +182,8 @@ export interface HostView {
   terminalType: string;
   notes: string | null;
   credentialConfigured: boolean;
+  /** True when a password secret is stored, regardless of the current auth method. */
+  passwordConfigured: boolean;
   updatedAtMs: number;
   lastConnectedAtMs: number | null;
   archived: boolean;

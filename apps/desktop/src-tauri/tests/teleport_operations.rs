@@ -26,7 +26,7 @@ use russh::{server, Channel, ChannelId};
 use selai_agent::COMMAND_TOOL;
 use selai_desktop_lib::{
     agent_service::TaskEventView,
-    dto::{HostInput, TrustMode},
+    dto::{CommandError, HostInput, TrustMode},
     network_service::{ForwardProfile, TeleportProfileInput},
 };
 use selai_domain::ErrorCode;
@@ -41,6 +41,36 @@ const HOSTNAME: &str = "node.cluster.invalid";
 const USER: &str = "alice";
 const STATUS_JSON: &str = r#"{"active":{"cluster":"cluster.invalid","username":"alice","roles":["access"],"logins":["alice"],"valid_until":"2999-01-01T00:00:00Z"}}"#;
 const LIMIT: Duration = Duration::from_secs(30);
+const MISSING_TSH_ERROR: &str = "Install the tsh client before connecting to this host.";
+
+fn assert_missing_tsh(error: CommandError) {
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert_eq!(error.message, MISSING_TSH_ERROR);
+}
+
+/// Restores `PATH` when the test ends, including on a panic.
+struct EmptyPath {
+    old: Option<std::ffi::OsString>,
+    _dir: tempfile::TempDir,
+}
+
+impl EmptyPath {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("empty PATH directory");
+        let old = std::env::var_os("PATH");
+        std::env::set_var("PATH", dir.path());
+        Self { old, _dir: dir }
+    }
+}
+
+impl Drop for EmptyPath {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(value) => std::env::set_var("PATH", value),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
 
 /// True when this machine has the system OpenSSH client the app asks for.
 fn system_ssh_available() -> bool {
@@ -512,6 +542,56 @@ impl Fixture {
         }
     }
 
+    /// A Teleport-assigned host with no staged `tsh` and no probe or trust.
+    /// Route resolution must stop before any server authentication attempt.
+    async fn without_tsh() -> Self {
+        global_fixture();
+        let harness = common::harness_after(|db| {
+            db.set_setting("teleport.enabled", &serde_json::json!(true), 1)
+                .expect("write teleport.enabled");
+        });
+        let node = start_node().await;
+        let identity = harness.dir.path().join("identity");
+        std::fs::write(
+            &identity,
+            identity_key()
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .expect("identity text")
+                .as_bytes(),
+        )
+        .expect("identity");
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod identity");
+        let view = harness
+            .services
+            .host_save(host_input(&identity))
+            .expect("save host");
+        let profile = harness
+            .services
+            .teleport_profile_save(TeleportProfileInput {
+                id: None,
+                proxy: PROXY.into(),
+                cluster: CLUSTER.into(),
+                user: USER.into(),
+            })
+            .expect("save teleport profile");
+        harness
+            .services
+            .teleport_profile_assign(&view.id, Some(&profile.id))
+            .expect("assign teleport route");
+        let calls = harness.dir.path().join("tsh-calls");
+        let invocations = harness.dir.path().join("tsh-invocations");
+        Self {
+            harness,
+            host: view.id,
+            calls,
+            invocations,
+            auth_attempts: Arc::clone(&node.auth_attempts),
+            commands: Arc::clone(&node.commands),
+            _node: node,
+        }
+    }
+
     fn proxy_invocations(&self) -> Vec<String> {
         std::fs::read_to_string(&self.invocations)
             .unwrap_or_default()
@@ -859,4 +939,127 @@ async fn a_disabled_toggle_blocks_the_route_without_a_direct_fallback() {
     assert!(fixture.proxy_invocations().is_empty());
     assert_eq!(fixture.auth_attempts.load(Ordering::SeqCst), 0);
     assert!(fixture.status_calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_missing_tsh_blocks_the_terminal_before_server_authentication() {
+    let _serial = serial().await;
+    let fixture = Fixture::without_tsh().await;
+    let _path = EmptyPath::new();
+
+    let error = fixture
+        .harness
+        .services
+        .terminal_connect(&fixture.host, 80, 24, Arc::new(|_| {}))
+        .await
+        .expect_err("a missing tsh must stop the terminal");
+    assert_missing_tsh(error);
+    assert_eq!(fixture.auth_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_missing_tsh_blocks_sftp_before_server_authentication() {
+    let _serial = serial().await;
+    let fixture = Fixture::without_tsh().await;
+    let _path = EmptyPath::new();
+
+    let error = fixture
+        .harness
+        .services
+        .sftp_connect(&fixture.host)
+        .await
+        .err()
+        .expect("a missing tsh must stop SFTP");
+    assert_missing_tsh(error);
+    assert_eq!(fixture.auth_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_missing_tsh_blocks_forwarding_before_server_authentication() {
+    let _serial = serial().await;
+    let fixture = Fixture::without_tsh().await;
+    let _path = EmptyPath::new();
+    let profile = fixture
+        .harness
+        .services
+        .forward_save(ForwardProfile {
+            id: String::new(),
+            name: "Missing tsh echo".into(),
+            host_id: fixture.host.clone(),
+            mode: "local".into(),
+            bind_address: "127.0.0.1".into(),
+            bind_port: 0,
+            target_host: "echo.test".into(),
+            target_port: 1234,
+        })
+        .expect("save forward profile");
+
+    let error = fixture
+        .harness
+        .services
+        .forward_start(&profile.profile.id, Arc::new(|_| {}))
+        .await
+        .err()
+        .expect("a missing tsh must stop forwarding");
+    assert_missing_tsh(error);
+    assert_eq!(fixture.auth_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_missing_tsh_blocks_the_host_probe_before_server_authentication() {
+    let _serial = serial().await;
+    let fixture = Fixture::without_tsh().await;
+    let _path = EmptyPath::new();
+
+    let error = fixture
+        .harness
+        .services
+        .host_probe(&fixture.host)
+        .await
+        .expect_err("a missing tsh must stop the host probe");
+    assert_missing_tsh(error);
+    assert_eq!(fixture.auth_attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_missing_tsh_blocks_agent_start_before_server_authentication() {
+    let _serial = serial().await;
+    let fixture = Fixture::without_tsh().await;
+    let _path = EmptyPath::new();
+    let mock = model(vec![Turn::Tool(
+        COMMAND_TOOL,
+        serde_json::json!({"command": "echo blocked"}),
+    )])
+    .await;
+    let provider = fixture
+        .harness
+        .services
+        .provider_save(provider_input(&format!("{}/v1", mock.uri())))
+        .expect("save provider");
+    assert!(
+        fixture
+            .harness
+            .services
+            .provider_test(&provider.id, "tool_calling")
+            .await
+            .expect("tool calling test")
+            .verified
+    );
+
+    let (on_event, _rx) = sink();
+    let error = fixture
+        .harness
+        .services
+        .agent_start_with_model(
+            &fixture.host,
+            &provider.id,
+            None,
+            "echo a marker",
+            &[],
+            on_event,
+        )
+        .await
+        .expect_err("a missing tsh must stop agent start");
+    assert_missing_tsh(error);
+    assert_eq!(fixture.auth_attempts.load(Ordering::SeqCst), 0);
 }

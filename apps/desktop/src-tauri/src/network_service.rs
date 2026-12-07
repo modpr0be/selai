@@ -794,6 +794,8 @@ mod tests {
 mod teleport_profile_tests {
     use super::*;
     use crate::dto::{HostInput, TeleportAssignmentInput};
+    use base64::Engine as _;
+    use selai_secrets::SshSecretKind;
 
     fn services() -> Services {
         Services::in_memory(Arc::new(selai_secrets::MemoryStore::new())).expect("services")
@@ -882,6 +884,15 @@ mod teleport_profile_tests {
         services
             .teleport_profile_save(valid_profile())
             .expect("teleport profile")
+    }
+
+    fn stored_secret(services: &Services, host_id: &str, kind: SshSecretKind) -> Option<Vec<u8>> {
+        let id = host_id.parse::<HostId>().expect("host id");
+        services
+            .secrets
+            .get(&SecretKey::ssh(id, kind))
+            .expect("read secret")
+            .map(|value| value.expose_for_transport().to_vec())
     }
 
     #[test]
@@ -1571,6 +1582,180 @@ mod teleport_profile_tests {
                 .expect("get")
                 .teleport_profile_id,
             None
+        );
+    }
+
+    #[test]
+    fn a_teleport_route_keeps_the_password_and_switching_back_restores_the_flag() {
+        let services = services();
+        let profile = save_profile(&services);
+
+        let host = services
+            .host_save(password_host_input())
+            .expect("password host");
+        assert!(host.credential_configured);
+        assert!(host.password_configured);
+        assert_eq!(
+            services.host_reveal_password(&host.id).expect("reveal"),
+            Some("host-secret".into())
+        );
+
+        let routed = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(host.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("password host through Teleport");
+        assert!(routed.password_configured);
+        let error = services
+            .host_reveal_password(&host.id)
+            .expect_err("automatic authentication does not reveal a password");
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert_eq!(
+            stored_secret(&services, &host.id, SshSecretKind::Password).as_deref(),
+            Some(b"host-secret".as_slice()),
+            "the Teleport route must keep the stored password"
+        );
+
+        let restored = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                password: None,
+                teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+                ..password_host_input()
+            })
+            .expect("switch back to password");
+        assert!(restored.credential_configured);
+        assert!(restored.password_configured);
+        assert_eq!(restored.teleport_profile_id, None);
+        assert_eq!(
+            services
+                .host_reveal_password(&host.id)
+                .expect("reveal after switch"),
+            Some("host-secret".into())
+        );
+    }
+
+    #[test]
+    fn clearing_a_teleport_route_without_an_auth_change_keeps_the_password() {
+        let services = services();
+        let profile = save_profile(&services);
+        let host = services
+            .host_save(password_host_input())
+            .expect("password host");
+        let routed = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(host.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("password host through Teleport");
+
+        services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+                ..host_input()
+            })
+            .expect("clear the route without an auth change");
+
+        assert_eq!(
+            stored_secret(&services, &host.id, SshSecretKind::Password).as_deref(),
+            Some(b"host-secret".as_slice()),
+            "a route clear without an auth change must not delete the password"
+        );
+    }
+
+    #[test]
+    fn clearing_a_teleport_route_without_an_auth_change_keeps_the_key_passphrase() {
+        let services = services();
+        let profile = save_profile(&services);
+        let host = services
+            .host_save(HostInput {
+                auth_method: "private_key".into(),
+                private_key_path: Some("/tmp/selai-test-private-key".into()),
+                key_passphrase: Some("passphrase-secret".into()),
+                ..host_input()
+            })
+            .expect("private key host");
+        assert!(host.credential_configured);
+        let routed = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(host.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput {
+                    profile_id: Some(profile.id.clone()),
+                }),
+                ..host_input()
+            })
+            .expect("private key host through Teleport");
+
+        services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(routed.updated_at_ms),
+                teleport_assignment: Some(TeleportAssignmentInput { profile_id: None }),
+                ..host_input()
+            })
+            .expect("clear the route without an auth change");
+
+        assert_eq!(
+            stored_secret(&services, &host.id, SshSecretKind::KeyPassphrase).as_deref(),
+            Some(b"passphrase-secret".as_slice()),
+            "a route clear without an auth change must not delete the passphrase"
+        );
+    }
+
+    #[test]
+    fn a_vault_key_flag_does_not_fake_a_stored_password() {
+        let mut services = services();
+        services.vault_managed = true;
+        let key_text = russh::keys::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[97; 32]),
+        )
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .expect("key text");
+        let key = services
+            .ssh_key_import(
+                "Vault key".into(),
+                base64::engine::general_purpose::STANDARD.encode(key_text.as_bytes()),
+                None,
+            )
+            .expect("import key");
+        let host = services
+            .host_save(HostInput {
+                label: "Vault key host".into(),
+                auth_method: "private_key".into(),
+                private_key_path: Some(format!("vault://key:{}", key.id)),
+                ..host_input()
+            })
+            .expect("key host");
+        assert!(host.credential_configured);
+
+        let switched = services
+            .host_save(HostInput {
+                id: Some(host.id.clone()),
+                expected_updated_at_ms: Some(host.updated_at_ms),
+                auth_method: "password".into(),
+                private_key_path: None,
+                ..host_input()
+            })
+            .expect("switch to password");
+        assert!(!switched.credential_configured);
+        assert!(!switched.password_configured);
+        assert_eq!(
+            services.host_reveal_password(&host.id).expect("reveal"),
+            None,
+            "a vault-key flag must not stand in for a stored password"
         );
     }
 

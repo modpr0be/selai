@@ -240,18 +240,26 @@ impl Services {
                 &PageRequest { cursor, limit: 50 },
             )
             .map_err(storage_error)?;
+        let mut items = page
+            .items
+            .into_iter()
+            .map(|host| {
+                let mut view = HostView::from(host);
+                let (proxy_id, teleport_profile_id) = network_assignment(&db, &view.id)?;
+                view.proxy_id = proxy_id;
+                view.teleport_profile_id = teleport_profile_id;
+                Ok(view)
+            })
+            .collect::<Result<Vec<_>, CommandError>>()?;
+        drop(db);
+        for view in &mut items {
+            if view.kind == "ssh" {
+                let id = parse_id::<HostId>(&view.id, "host")?;
+                view.password_configured = self.host_password_configured(id);
+            }
+        }
         Ok(Page {
-            items: page
-                .items
-                .into_iter()
-                .map(|host| {
-                    let mut view = HostView::from(host);
-                    let (proxy_id, teleport_profile_id) = network_assignment(&db, &view.id)?;
-                    view.proxy_id = proxy_id;
-                    view.teleport_profile_id = teleport_profile_id;
-                    Ok(view)
-                })
-                .collect::<Result<_, CommandError>>()?,
+            items,
             next_cursor: page.next_cursor,
         })
     }
@@ -432,7 +440,21 @@ impl Services {
         let (proxy_id, teleport_profile_id) = network_assignment(&db, &view.id)?;
         view.proxy_id = proxy_id;
         view.teleport_profile_id = teleport_profile_id;
+        drop(db);
+        if view.kind == "ssh" {
+            view.password_configured = self.host_password_configured(id);
+        }
         Ok(view)
+    }
+
+    /// Whether a password secret exists for a non-local host. This is a fact
+    /// about the store, not about the host's current authentication method.
+    /// It is best effort: a locked or unavailable store reports `false` so host
+    /// metadata still loads; the explicit reveal command surfaces the real error.
+    fn host_password_configured(&self, id: HostId) -> bool {
+        self.secrets
+            .get(&SecretKey::ssh(id, SshSecretKind::Password))
+            .is_ok_and(|secret| secret.is_some())
     }
 
     /// Creates or updates a host. Secrets are written to the active store first;
@@ -611,7 +633,13 @@ impl Services {
                 }
                 if auth_changed {
                     self.secrets.delete(&passphrase_key).map_err(secret_error)?;
-                    configured = written.contains(&password_key);
+                    // A switch back to Password keeps a stored password when the
+                    // form sends no new one, so the flag must follow the store.
+                    configured = self
+                        .secrets
+                        .get(&password_key)
+                        .map_err(secret_error)?
+                        .is_some();
                 }
             }
             AuthMethod::PrivateKey => {
