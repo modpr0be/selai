@@ -3,8 +3,6 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useRef, useState, t
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AgentPanel } from './tabs/AgentPanel';
-import { HistoryTab } from './tabs/HistoryTab';
-import { SettingsPage } from './tabs/SettingsPage';
 import { HostsSidebar } from './tabs/HostsSidebar';
 import { ProvidersPanel } from './tabs/ProvidersPanel';
 import { appInfo, describeError, localHost, storageStatus, type AppInfo, type HostView } from './ipc';
@@ -25,6 +23,8 @@ const SshKeysPage = lazy(() => import('./tabs/SshKeysPage').then((m) => ({ defau
 const SftpPage = lazy(() => import('./tabs/SftpPage').then((m) => ({ default: m.SftpPage })));
 const ForwardingPage = lazy(() => import('./tabs/ForwardingPage').then((m) => ({ default: m.ForwardingPage })));
 const ProxiesPage = lazy(() => import('./tabs/ProxiesPage').then((m) => ({ default: m.ProxiesPage })));
+const HistoryTab = lazy(() => import('./tabs/HistoryTab').then((m) => ({ default: m.HistoryTab })));
+const SettingsPage = lazy(() => import('./tabs/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 
 /** A tab in the centre area: a terminal, or one of the pages that open as a tab. */
 type PageId = 'history' | 'providers' | 'keys' | 'sftp' | 'forwarding' | 'proxies' | 'settings';
@@ -446,7 +446,9 @@ export function Workbench() {
             )}
             {workspaceAvailable && tabs.some((t) => t.kind === 'history') && (
               <div className="editor-page" hidden={active?.kind !== 'history'}>
-                <HistoryTab visible={active?.kind === 'history'} />
+                <Suspense fallback={<div className="welcome"><span className="spinner spinner-lg" /></div>}>
+                  <HistoryTab visible={active?.kind === 'history'} />
+                </Suspense>
               </div>
             )}
             {workspaceAvailable && tabs.some((t) => t.kind === 'providers') && (
@@ -456,7 +458,9 @@ export function Workbench() {
             )}
             {workspaceAvailable && tabs.some((t) => t.kind === 'settings') && (
               <div className="editor-page" hidden={active?.kind !== 'settings'}>
-                <SettingsPage />
+                <Suspense fallback={<div className="welcome"><span className="spinner spinner-lg" /></div>}>
+                  <SettingsPage />
+                </Suspense>
               </div>
             )}
             {workspaceAvailable && tabs.some((t) => t.kind === 'keys') && (
