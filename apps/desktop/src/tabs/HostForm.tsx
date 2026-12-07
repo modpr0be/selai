@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   describeError,
   groupList,
@@ -6,14 +6,17 @@ import {
   hostRevealPassword,
   hostSave,
   sshKeyList,
+  teleportNodeList,
   teleportProfileList,
   teleportProfileSave,
+  teleportSessionStatus,
   teleportStatus,
   type AuthMethod,
   type HostInput,
   type HostView,
   type GroupView,
   type SshKeyView,
+  type TeleportNode,
   type TeleportProfile,
 } from '../ipc';
 import { Field } from '../ui/Field';
@@ -22,6 +25,13 @@ import { PasswordInput } from '../ui/PasswordInput';
 import { ChevronIcon, KeyIcon } from '../ui/icons';
 import { ThemedSelect } from '../ui/ThemedSelect';
 import { proxyList, type ProxyProfile } from '../network';
+import {
+  copyTarget,
+  isIpLiteral,
+  matchHosts,
+  pickNode,
+  type MatchRow,
+} from './teleportMatch';
 
 interface Props {
   host: HostView | null;
@@ -138,6 +148,19 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
   const [teleportReload, setTeleportReload] = useState(0);
   const [teleportDraft, setTeleportDraft] = useState<TeleportDraft>({ proxy: '', cluster: '', user: '' });
   const [loadedProfile, setLoadedProfile] = useState<TeleportProfile | null>(null);
+  const [teleportNodes, setTeleportNodes] = useState<TeleportNode[]>([]);
+  const [teleportCandidates, setTeleportCandidates] = useState<TeleportNode[] | null>(null);
+  const [teleportPrefillRow, setTeleportPrefillRow] = useState<MatchRow | null>(null);
+  const [teleportPrefillHint, setTeleportPrefillHint] = useState<string | null>(null);
+  const prefillSeq = useRef(0);
+  // Latest values for the async prefill: the request must see edits the user
+  // makes while tsh status or node list is still running.
+  const formLabelRef = useRef(form.label);
+  const formHostnameRef = useRef(form.hostname);
+  const clusterRef = useRef(teleportDraft.cluster.trim());
+  formLabelRef.current = form.label;
+  formHostnameRef.current = form.hostname;
+  clusterRef.current = teleportDraft.cluster.trim();
   // A profile created by a save that failed later is reused on retry when its
   // normalized values are unchanged, so a retry never creates a second copy.
   const [createdProfile, setCreatedProfile] = useState<TeleportProfile | null>(null);
@@ -223,21 +246,111 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
 
   function chooseRoute(value: RouteChoice) {
     if (value === route) return;
+    prefillSeq.current += 1;
     setRoute(value);
+    setTeleportCandidates(null);
+    setTeleportPrefillRow(null);
+    setTeleportPrefillHint(null);
     if (value === 'teleport') {
       setAuthNotice(null);
       if (form.authMethod === 'password' || form.authMethod === 'private_key') {
         setForm((previous) => ({ ...previous, authMethod: 'auto', privateKeyPath: '' }));
         setAuthNotice('Authentication changed to Automatic (system OpenSSH). Teleport cannot use a saved password or vault key.');
       }
+      if (teleportEnabled === true) void prefillTeleport();
     } else {
       setAuthNotice(null);
     }
   }
 
+  /**
+   * Fills Host and Port from one strong match, or offers a picker. A late
+   * response from an earlier route choice is ignored by the sequence number.
+   */
+  async function prefillTeleport() {
+    const seq = prefillSeq.current;
+    const requestedHostname = formHostnameRef.current;
+    const requestedCluster = clusterRef.current;
+    try {
+      const status = await teleportSessionStatus();
+      if (seq !== prefillSeq.current) return;
+      const active = status.active;
+      if (!active || active.expired) return;
+      setTeleportDraft((previous) => ({
+        proxy: previous.proxy.trim() ? previous.proxy : active.proxy ?? '',
+        cluster: previous.cluster.trim() ? previous.cluster : active.cluster,
+        user: previous.user.trim() ? previous.user : active.username,
+      }));
+      const nodes = await teleportNodeList();
+      if (seq !== prefillSeq.current) return;
+      const hostname = formHostnameRef.current;
+      // An empty draft is equivalent to the session cluster we are about to
+      // fill in, so that automatic fill is not mistaken for a user edit.
+      const cluster = clusterRef.current || active.cluster;
+      if (hostname !== requestedHostname || cluster !== (requestedCluster || active.cluster)) {
+        return;
+      }
+      setTeleportNodes(nodes);
+      const synthetic: HostView = {
+        id: '',
+        label: formLabelRef.current,
+        groupId: form.groupId || null,
+        proxyId: null,
+        teleportProfileId: null,
+        hostname,
+        port: Number(form.port) || 22,
+        username: form.username,
+        authMethod: form.authMethod,
+        privateKeyPath: form.privateKeyPath || null,
+        connectTimeoutSeconds: Number(form.connectTimeoutSeconds) || 15,
+        keepAliveSeconds: Number(form.keepAliveSeconds) || 0,
+        terminalType: form.terminalType,
+        notes: null,
+        credentialConfigured: false,
+        passwordConfigured: false,
+        updatedAtMs: 0,
+        lastConnectedAtMs: null,
+        archived: false,
+        kind: 'ssh',
+      };
+      const row = matchHosts([synthetic], nodes, cluster, active.logins)[0];
+      if (!row) return;
+      if (row.status === 'match' && row.node && row.target) {
+        const target = row.target;
+        setForm((previous) => ({ ...previous, hostname: target.hostname, port: String(target.port) }));
+        setTeleportPrefillHint(`Filled from Teleport server ${row.node.hostname}.`);
+        setTeleportCandidates(null);
+        setTeleportPrefillRow(null);
+        return;
+      }
+      setTeleportPrefillHint(null);
+      setTeleportPrefillRow(row);
+      setTeleportCandidates(row.status === 'none' ? nodes : row.candidates);
+    } catch {
+      // Prefill is a convenience; a failed lookup leaves the form as typed.
+    }
+  }
+
+  function chooseTeleportServer(nodeId: string) {
+    const node = teleportNodes.find((item) => item.id === nodeId);
+    if (!node) return;
+    const cluster = teleportDraft.cluster.trim();
+    const picked = teleportPrefillRow
+      ? pickNode(teleportPrefillRow, node, teleportNodes, cluster)
+      : null;
+    const target = picked?.target ?? copyTarget(node, teleportNodes, cluster);
+    setForm((previous) => ({ ...previous, hostname: target.hostname, port: String(target.port) }));
+    setTeleportPrefillHint(`Filled from Teleport server ${node.hostname}.`);
+    setTeleportPrefillRow(picked);
+  }
+
   function routeProblem(): string | null {
     if (route === 'proxy' && !form.proxyId) return 'Choose a proxy profile or pick another route.';
     if (route !== 'teleport') return null;
+    if (isIpLiteral(form.hostname)) {
+      const cluster = teleportDraft.cluster.trim() || '<cluster>';
+      return `With Teleport, use the server name from Teleport, not an IP address. Teleport hosts are named <server>.${cluster}.`;
+    }
     const usernameProblem = teleportUsernameProblem(form.username);
     if (usernameProblem) return usernameProblem;
     if (!teleportEditing) return null;
@@ -457,6 +570,23 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
               <Field label="Teleport account" hint="For reference only. Selai uses the account signed in to tsh, and logs in to the server with the SSH username under Credentials.">
                 <input value={teleportDraft.user} placeholder="alice" disabled={routeLocked || busy} onChange={(e) => setTeleportDraft({ ...teleportDraft, user: e.target.value })} />
               </Field>
+              {teleportPrefillHint && <p className="hint" role="status">{teleportPrefillHint}</p>}
+              {teleportCandidates && teleportCandidates.length > 0 && !routeLocked && (
+                <Field label="Teleport server" hint="Choose the Teleport server that matches this host.">
+                  <ThemedSelect
+                    label="Teleport server"
+                    value={teleportPrefillRow?.node?.id ?? ''}
+                    options={teleportCandidates.map((node) => {
+                      const target = copyTarget(node, teleportNodes, teleportDraft.cluster.trim());
+                      return {
+                        value: node.id,
+                        label: `${node.hostname} · ${target.hostname}:${target.port}`,
+                      };
+                    })}
+                    onChange={chooseTeleportServer}
+                  />
+                </Field>
+              )}
               {draftChanged && !routeLocked && (
                 <p className="hint">
                   Saving creates a separate Teleport profile for this host. Other hosts that use the current profile keep their settings.

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as ipc from '../ipc';
 import { HostForm } from './HostForm';
@@ -512,5 +512,135 @@ describe('Teleport route editing', () => {
       proxyId: null,
       teleportAssignment: { profileId: 'tp-new' },
     });
+  });
+});
+
+function enableMigrationSession(nodes: ipc.TeleportNode[]) {
+  vi.mocked(ipc.teleportStatus).mockResolvedValue({ enabled: true } as ipc.TeleportStatus);
+  vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue({
+    enabled: true,
+    state: 'active',
+    verificationUrl: null,
+    prompt: null,
+    error: null,
+    active: {
+      username: 'tomgre',
+      cluster: 'teleport.dwarapala.id',
+      roles: ['access'],
+      logins: ['psg'],
+      validUntil: '2999-01-01T00:00:00Z',
+      expired: false,
+      proxy: 'teleport.dwarapala.id:443',
+    },
+  });
+  vi.spyOn(ipc, 'teleportNodeList').mockResolvedValue(nodes);
+}
+
+describe('Teleport host migration prefill', () => {
+  it('fills Host and Port from one strong label match (AC8)', async () => {
+    enableMigrationSession([
+      { id: 'node-1', hostname: 'automation', addr: '10.1.1.66:3022', subKind: 'agent' },
+    ]);
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'automation');
+    fill('Host name or IP', '100.122.81.18');
+    fill('Username', 'psg');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Host name or IP')).toHaveValue('automation.teleport.dwarapala.id'));
+    expect(screen.getByLabelText('Port')).toHaveValue('3022');
+    expect(screen.getByLabelText('Cluster')).toHaveValue('teleport.dwarapala.id');
+    expect(screen.getByText('Filled from Teleport server automation.')).toBeVisible();
+  });
+
+  it('blocks a raw IP on the Teleport route when no node matches (AC8)', async () => {
+    enableMigrationSession([]);
+    const save = vi.spyOn(ipc, 'hostSave');
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'automation');
+    fill('Host name or IP', '100.122.81.18');
+    fill('Username', 'psg');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    await waitFor(() => expect(screen.getByLabelText('Cluster')).toHaveValue('teleport.dwarapala.id'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Teleport hosts are named <server>.teleport.dwarapala.id.',
+    );
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('offers a picker for two candidates and fills the chosen target (AC8)', async () => {
+    enableMigrationSession([
+      { id: 'web-a', hostname: 'web', addr: '10.1.1.70:3022', subKind: 'agent' },
+      { id: 'web-b', hostname: 'web', addr: '10.1.1.71:3022', subKind: 'agent' },
+    ]);
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'web');
+    fill('Host name or IP', '10.9.9.9');
+    fill('Username', 'psg');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+
+    await screen.findByRole('combobox', { name: 'Teleport server' });
+    chooseSelectValue('Teleport server', 'web-b');
+    expect(screen.getByLabelText('Host name or IP')).toHaveValue('web-b.teleport.dwarapala.id');
+    expect(screen.getByLabelText('Port')).toHaveValue('3022');
+  });
+
+  it('does not apply a stale prefill after Host or Cluster changes in flight', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue({ enabled: true } as ipc.TeleportStatus);
+    let resolveStatus: (value: ipc.TeleportSessionStatus) => void = () => {};
+    const statusPromise = new Promise<ipc.TeleportSessionStatus>((resolve) => {
+      resolveStatus = resolve;
+    });
+    vi.spyOn(ipc, 'teleportSessionStatus').mockReturnValue(statusPromise);
+    let resolveNodes: (value: ipc.TeleportNode[]) => void = () => {};
+    const nodesPromise = new Promise<ipc.TeleportNode[]>((resolve) => {
+      resolveNodes = resolve;
+    });
+    const nodeList = vi.spyOn(ipc, 'teleportNodeList').mockReturnValue(nodesPromise);
+
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fill('Label', 'automation');
+    fill('Host name or IP', '100.122.81.18');
+    fill('Username', 'psg');
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+
+    // Both requests are still pending while the operator changes the values.
+    fill('Host name or IP', 'manual.example.test');
+    fill('Cluster', 'other.example.com');
+
+    await act(async () => {
+      resolveStatus({
+        enabled: true,
+        state: 'active',
+        verificationUrl: null,
+        prompt: null,
+        error: null,
+        active: {
+          username: 'tomgre',
+          cluster: 'teleport.dwarapala.id',
+          roles: ['access'],
+          logins: ['psg'],
+          validUntil: '2999-01-01T00:00:00Z',
+          expired: false,
+          proxy: 'teleport.dwarapala.id:443',
+        },
+      });
+    });
+    await waitFor(() => expect(nodeList).toHaveBeenCalledTimes(1));
+    expect(screen.getByLabelText('Cluster')).toHaveValue('other.example.com');
+
+    await act(async () => {
+      resolveNodes([
+        { id: 'node-1', hostname: 'automation', addr: '10.1.1.66:3022', subKind: 'agent' },
+      ]);
+    });
+
+    expect(screen.getByLabelText('Host name or IP')).toHaveValue('manual.example.test');
+    expect(screen.getByLabelText('Cluster')).toHaveValue('other.example.com');
+    expect(screen.queryByText('Filled from Teleport server automation.')).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: 'Teleport server' })).not.toBeInTheDocument();
   });
 });

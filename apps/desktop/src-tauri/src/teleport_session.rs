@@ -22,6 +22,7 @@ use std::{
 };
 
 use selai_domain::{ErrorCode, HostId};
+use selai_ssh::TeleportRoute;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio::{
@@ -115,6 +116,18 @@ pub struct TeleportActiveView {
     logins: Vec<String>,
     valid_until: String,
     expired: bool,
+    /// The proxy from `tsh status` as `host:port`. `profile_url` is an HTTPS
+    /// URL, which `teleport_profile_save` does not accept.
+    proxy: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeleportNodeView {
+    id: String,
+    hostname: String,
+    addr: String,
+    sub_kind: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1412,6 +1425,8 @@ struct RawActive {
     roles: Vec<String>,
     logins: Vec<String>,
     valid_until: String,
+    #[serde(default)]
+    profile_url: String,
 }
 
 fn parse_status(bytes: &str) -> Option<TeleportActiveView> {
@@ -1428,7 +1443,99 @@ fn parse_status(bytes: &str) -> Option<TeleportActiveView> {
         logins: clean_list(active.logins),
         valid_until,
         expired: expires_ms <= crate::service::now_ms(),
+        proxy: proxy_from_profile_url(&active.profile_url),
     })
+}
+
+/// Converts the HTTPS proxy URL from `tsh status` into the `host:port` that
+/// `TeleportRoute::validate_proxy` accepts. An absent port means 443, which is
+/// the default Teleport web proxy port.
+fn proxy_from_profile_url(raw: &str) -> Option<String> {
+    let rest = raw.trim().strip_prefix("https://")?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return None;
+    }
+    let has_port = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']')
+            .is_some_and(|(_, tail)| tail.starts_with(':'))
+    } else {
+        authority.contains(':')
+    };
+    let candidate = if has_port {
+        authority.to_owned()
+    } else {
+        format!("{authority}:443")
+    };
+    TeleportRoute::validate_proxy(&candidate).ok()
+}
+
+// ---- node list --------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct RawNode {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    sub_kind: String,
+    #[serde(default)]
+    metadata: RawNodeMetadata,
+    #[serde(default)]
+    spec: RawNodeSpec,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawNodeMetadata {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawNodeSpec {
+    #[serde(default)]
+    hostname: String,
+    #[serde(default)]
+    addr: String,
+}
+
+fn parse_nodes(stdout: &str) -> Option<Vec<TeleportNodeView>> {
+    let raw: Vec<RawNode> = serde_json::from_str(stdout).ok()?;
+    let mut nodes = Vec::new();
+    for node in raw {
+        if !(node.kind.is_empty() || node.kind.eq_ignore_ascii_case("node")) {
+            continue;
+        }
+        let Some(id) = clean_identity(&node.metadata.name) else {
+            continue;
+        };
+        let Some(hostname) = clean_identity(&node.spec.hostname) else {
+            continue;
+        };
+        // ponytail: cap the list at 2000 nodes so a huge cluster cannot flood
+        // the IPC payload and the drawer; no cluster in use comes close.
+        if nodes.len() >= 2000 {
+            break;
+        }
+        nodes.push(TeleportNodeView {
+            id,
+            hostname,
+            addr: truncate_chars(sanitize_text(&node.spec.addr), 255),
+            sub_kind: truncate_chars(sanitize_text(&node.sub_kind), 255),
+        });
+    }
+    Some(nodes)
+}
+
+/// Lists the cluster nodes for the host migration flow. A failed command is an
+/// expired session, and raw stderr never reaches the UI.
+async fn node_list(binary: &Path) -> Result<Vec<TeleportNodeView>, CommandError> {
+    let captured = run_capture(binary, &["ls", "--format=json"], STATUS_TIMEOUT)
+        .await
+        .map_err(|_| invalid(SESSION_EXPIRED_MESSAGE))?;
+    if !captured.success {
+        return Err(invalid(SESSION_EXPIRED_MESSAGE));
+    }
+    parse_nodes(&captured.stdout).ok_or_else(|| error("Could not read the Teleport server list."))
 }
 
 pub(crate) const SESSION_EXPIRED_MESSAGE: &str =
@@ -1556,6 +1663,19 @@ pub async fn teleport_session_status(
         session.prepare(&services, &teleport)?
     };
     Ok(session.status(&prepared.binary).await)
+}
+
+#[tauri::command]
+pub async fn teleport_node_list(
+    state: State<'_, AppState>,
+    teleport: State<'_, TeleportService>,
+    session: State<'_, TeleportSessionService>,
+) -> Result<Vec<TeleportNodeView>, CommandError> {
+    let prepared = {
+        let services = state.services()?;
+        session.prepare(&services, &teleport)?
+    };
+    node_list(&prepared.binary).await
 }
 
 #[tauri::command]
@@ -2292,6 +2412,82 @@ exit 1"#;
         let json = status_json("teleport.example.com", "alice", "2000-01-01T00:00:00Z");
         let active = parse_status(json.as_str()).expect("valid status");
         assert!(active.expired);
+    }
+
+    #[test]
+    fn profile_urls_become_host_port_proxies() {
+        assert_eq!(
+            proxy_from_profile_url("https://teleport.dwarapala.id:443").as_deref(),
+            Some("teleport.dwarapala.id:443")
+        );
+        assert_eq!(
+            proxy_from_profile_url("https://teleport.example.com").as_deref(),
+            Some("teleport.example.com:443")
+        );
+        assert_eq!(
+            proxy_from_profile_url("https://teleport.example.com:3080/web").as_deref(),
+            Some("teleport.example.com:3080")
+        );
+        assert_eq!(
+            proxy_from_profile_url("https://[::1]:3080/web").as_deref(),
+            Some("[::1]:3080")
+        );
+        assert_eq!(
+            proxy_from_profile_url("https://[::1]").as_deref(),
+            Some("[::1]:443")
+        );
+        assert!(proxy_from_profile_url("http://x:1").is_none());
+        assert!(proxy_from_profile_url("").is_none());
+        assert!(proxy_from_profile_url("https://bad host:443").is_none());
+    }
+
+    #[test]
+    fn status_parser_reports_the_proxy_when_profile_url_is_present() {
+        let json = r#"{"active":{"cluster":"teleport.example.com","username":"alice","roles":[],"logins":[],"valid_until":"2999-01-01T00:00:00Z","profile_url":"https://teleport.example.com:443"},"profiles":[]}"#;
+        let active = parse_status(json).expect("valid status");
+        assert_eq!(active.proxy.as_deref(), Some("teleport.example.com:443"));
+
+        let without = status_json("teleport.example.com", "alice", "2999-01-01T00:00:00Z");
+        let active = parse_status(&without).expect("valid status");
+        assert!(active.proxy.is_none());
+    }
+
+    #[test]
+    fn node_parser_keeps_only_usable_nodes() {
+        let json = r#"[{"kind":"node","metadata":{"name":"node-a"},"spec":{"hostname":"automation","addr":"10.1.1.66:3022"},"sub_kind":"agent"},{"kind":"node","metadata":{"name":"node-b"},"spec":{"hostname":"legacy","addr":"10.0.0.9:2222"},"sub_kind":"openssh"},{"kind":"node","metadata":{"name":"node-c"},"spec":{"hostname":"empty-addr","addr":""},"sub_kind":"agent"},{"kind":"app","metadata":{"name":"app-a"},"spec":{"hostname":"ignored","addr":"10.1.1.67:3022"},"sub_kind":"app"},{"kind":"node","metadata":{"name":"node-d"},"spec":{"hostname":"","addr":"10.0.0.10:3022"},"sub_kind":"agent"}]"#;
+        let nodes = parse_nodes(json).expect("valid node list");
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].id, "node-a");
+        assert_eq!(nodes[0].hostname, "automation");
+        assert_eq!(nodes[0].addr, "10.1.1.66:3022");
+        assert_eq!(nodes[0].sub_kind, "agent");
+        assert_eq!(nodes[1].sub_kind, "openssh");
+        assert_eq!(nodes[2].addr, "");
+        assert!(parse_nodes("{not json").is_none());
+    }
+
+    #[tokio::test]
+    async fn node_list_reads_nodes_and_maps_failures_to_an_expired_session() {
+        let directory = TempDir::new().expect("temp dir");
+        let fixture = r#"[{"kind":"node","metadata":{"name":"node-a"},"spec":{"hostname":"automation","addr":"10.1.1.66:3022"},"sub_kind":"agent"}]"#;
+        let body = format!(
+            "if [ \"$1\" = \"ls\" ]; then\n  printf '%s' '{fixture}'\n  exit 0\nfi\nexit 1"
+        );
+        let binary = write_script(directory.path(), &body);
+        let nodes = node_list(&binary).await.expect("node list");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].hostname, "automation");
+
+        let failing = write_script(directory.path(), "exit 1");
+        let error = node_list(&failing).await.expect_err("failed tsh");
+        assert_eq!(error.message, SESSION_EXPIRED_MESSAGE);
+
+        let malformed = write_script(
+            directory.path(),
+            "if [ \"$1\" = \"ls\" ]; then\n  printf '%s' '{not json'\n  exit 0\nfi\nexit 1",
+        );
+        let error = node_list(&malformed).await.expect_err("malformed output");
+        assert_eq!(error.message, "Could not read the Teleport server list.");
     }
 
     #[tokio::test]

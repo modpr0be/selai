@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   appPaths,
   describeError,
@@ -6,6 +6,7 @@ import {
   preferencesSet,
   teleportCheckUpdate,
   teleportInstall,
+  teleportNodeList,
   teleportSessionAnswer,
   teleportSessionDetails,
   teleportSessionLogin,
@@ -15,12 +16,16 @@ import {
   teleportSettingsSet,
   teleportStatus,
   type AppPaths,
+  type TeleportNode,
   type TeleportPromptKind,
   type TeleportSessionStatus,
   type TeleportSettingsInput,
   type TeleportStatus,
   type TeleportUpdateMode,
 } from '../ipc';
+import { TeleportHostReview } from './TeleportHostReview';
+import { matchHosts } from './teleportMatch';
+import { useSshHosts } from './useSshHosts';
 
 function teleportSummary(status: TeleportStatus): string {
   if (!status.supported) {
@@ -77,7 +82,15 @@ export function SettingsPage() {
   const [teleportDetails, setTeleportDetails] = useState<string | null>(null);
   const [teleportDetailsBusy, setTeleportDetailsBusy] = useState(false);
   const [teleportDetailsError, setTeleportDetailsError] = useState<string | null>(null);
+  const [teleportNodes, setTeleportNodes] = useState<TeleportNode[]>([]);
+  const [migrationDismissed, setMigrationDismissed] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [migrationNotice, setMigrationNotice] = useState<string | null>(null);
   const teleportReady = Boolean(teleport?.enabled && teleport.binary);
+  const activeTeleport = teleportSession?.active ?? null;
+  const sessionLive = activeTeleport !== null && !activeTeleport.expired;
+  const sessionCluster = activeTeleport?.cluster ?? null;
+  const { hosts: savedHosts } = useSshHosts(sessionLive);
 
   useEffect(() => {
     let active = true;
@@ -133,6 +146,35 @@ export function SettingsPage() {
       window.clearInterval(timer);
     };
   }, [teleportSessionPolling]);
+
+  useEffect(() => {
+    if (!sessionLive || sessionCluster === null) {
+      setTeleportNodes([]);
+      return;
+    }
+    let live = true;
+    teleportNodeList()
+      .then((rows) => {
+        if (live) setTeleportNodes(rows);
+      })
+      .catch(() => {
+        // A quiet failure hides the migration banner instead of showing noise.
+        if (live) setTeleportNodes([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [sessionLive, sessionCluster]);
+
+  // The banner count skips profiles so it needs no extra IPC call. The drawer
+  // loads profiles and stays exact.
+  const migrationCount = useMemo(() => {
+    if (!sessionLive || !activeTeleport) return 0;
+    return matchHosts(savedHosts, teleportNodes, activeTeleport.cluster, activeTeleport.logins, {
+      hosts: savedHosts,
+      profiles: [],
+    }).filter((row) => row.status !== 'none' && row.status !== 'already').length;
+  }, [sessionLive, activeTeleport, savedHosts, teleportNodes]);
 
   async function saveLimits() {
     setBusy(true);
@@ -366,6 +408,22 @@ export function SettingsPage() {
                         Log out
                       </button>
                     </div>
+                    {migrationCount > 0 && !migrationDismissed && (
+                      <div className="banner" data-tone="warning" role="status">
+                        <span className="grow">
+                          {`${migrationCount} saved host${migrationCount === 1 ? '' : 's'} match${migrationCount === 1 ? 'es' : ''} servers in ${teleportSession.active.cluster}. Selai can add a Teleport copy of each one. Your direct profiles stay as they are.`}
+                        </span>
+                        <button type="button" className="btn btn-sm" onClick={() => setReviewOpen(true)}>
+                          Review hosts
+                        </button>
+                        <button type="button" className="btn btn-sm" onClick={() => setMigrationDismissed(true)}>
+                          Not now
+                        </button>
+                      </div>
+                    )}
+                    {migrationNotice && (
+                      <p className="banner" role="status" data-tone="success">{migrationNotice}</p>
+                    )}
                   </>
                 )}
                 {(!teleportSession?.active || teleportSession.active.expired) && (
@@ -513,6 +571,17 @@ export function SettingsPage() {
 
       {error && <p className="banner" role="alert" data-tone="danger">{error}</p>}
       {notice && <p className="banner" role="status" data-tone="success">{notice}</p>}
+      {reviewOpen && activeTeleport && !activeTeleport.expired && (
+        <TeleportHostReview
+          session={activeTeleport}
+          nodes={teleportNodes}
+          onClose={() => setReviewOpen(false)}
+          onAdded={(message) => {
+            setMigrationNotice(message);
+            setReviewOpen(false);
+          }}
+        />
+      )}
     </section>
   );
 }
