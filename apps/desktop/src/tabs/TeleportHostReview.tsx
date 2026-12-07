@@ -1,10 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   describeError,
-  hostSave,
-  HOSTS_CHANGED,
   teleportProfileList,
-  teleportProfileSave,
   type TeleportActiveSession,
   type TeleportNode,
   type TeleportProfile,
@@ -13,13 +10,16 @@ import { Drawer } from '../ui/Overlay';
 import { ThemedSelect } from '../ui/ThemedSelect';
 import { useSshHosts } from './useSshHosts';
 import {
-  copyLabel,
-  copyNotes,
-  copyTarget,
-  matchHosts,
-  type MatchRow,
-  type MatchedBy,
-} from './teleportMatch';
+  applyTeleportCopies,
+  copyIdentity,
+  sessionKey,
+  teleportNotice,
+  TeleportProfileSaveError,
+  TeleportSessionChangedError,
+  type CopyRow,
+  type OnboardingReason,
+} from './teleportOnboarding';
+import { copyTarget, matchHosts, type MatchRow, type MatchedBy } from './teleportMatch';
 
 interface Props {
   session: TeleportActiveSession;
@@ -36,15 +36,22 @@ interface RowOverride {
 function matchedByLabel(matchedBy: MatchedBy): string {
   switch (matchedBy) {
     case 'label':
-      return 'Label';
+      return 'Host label';
     case 'hostname':
-      return 'Hostname';
+      return 'Host name';
     case 'ip':
       return 'IP address';
     case null:
       return '—';
   }
 }
+
+const EXPLANATION = 'A Teleport host connects through your Teleport cluster instead of straight to '
+  + 'the server. Its name is usually <node>.<cluster>; when two servers share a name, Selai uses the '
+  + 'server ID instead. The port is 3022 for servers that run the Teleport agent, or the port from '
+  + 'tsh ls for OpenSSH servers. Selai adds strong matches by itself when Teleport allows the login. '
+  + 'This list shows every saved direct host: copies already added, weaker matches, hosts with no '
+  + 'server, and copies you deleted. Check a row to add or re-add its copy.';
 
 export function TeleportHostReview({ session, nodes, onClose, onAdded }: Props) {
   const { hosts } = useSshHosts(true);
@@ -108,66 +115,69 @@ export function TeleportHostReview({ session, nodes, onClose, onAdded }: Props) 
   async function addCopies() {
     if (busy || selected.length === 0) return;
     if (!session.proxy) {
-      setFailure('The Teleport proxy is not available from tsh status. Sign in to Teleport again.');
+      const notice = teleportNotice({
+        trigger: 'session',
+        reason: 'no-proxy',
+        cluster: session.cluster,
+        added: [],
+        failed: [],
+      });
+      setFailure(notice?.text ?? null);
       return;
     }
     const proxy = session.proxy;
     setBusy(true);
     setFailure(null);
     try {
-      let profile = profiles.find((item) =>
-        item.proxy === proxy && item.cluster === session.cluster && item.user === session.username) ?? null;
-      if (!profile) {
-        const saved = await teleportProfileSave({
-          proxy,
-          cluster: session.cluster,
-          user: session.username,
-        });
-        profile = saved;
-        setProfiles((previous) => [...previous, saved]);
-      }
-      const profileId = profile.id;
-      const taken = hosts.map((item) => item.label);
+      const copies: CopyRow[] = [];
       const seen = new Set<string>();
-      const added: string[] = [];
-      const failed: string[] = [];
       for (const row of selected) {
-        const target = row.target;
-        const node = row.node;
-        if (!target || !node) continue;
-        const key = `${target.hostname.toLowerCase()}|${row.host.username}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const label = copyLabel(row.host.label, taken);
-        try {
-          await hostSave({
-            label,
-            groupId: row.host.groupId,
-            hostname: target.hostname,
-            port: target.port,
-            username: row.host.username,
-            authMethod: 'auto',
-            privateKeyPath: null,
-            connectTimeoutSeconds: row.host.connectTimeoutSeconds,
-            keepAliveSeconds: row.host.keepAliveSeconds,
-            terminalType: row.host.terminalType,
-            notes: copyNotes(row.host, node),
-            teleportAssignment: { profileId },
-          });
-          taken.push(label);
-          added.push(label);
-        } catch (err) {
-          failed.push(`${row.host.label}: ${describeError(err)}`);
-        }
+        if (!row.target) continue;
+        const identity = copyIdentity(session.cluster, row.target, row.host.username);
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        copies.push({ row, identity });
       }
-      window.dispatchEvent(new Event(HOSTS_CHANGED));
-      if (failed.length > 0) {
-        setFailure(`Could not add ${failed.length} Teleport host${failed.length === 1 ? '' : 's'}: ${failed.join('; ')}`);
+      const applied = await applyTeleportCopies({
+        session,
+        proxy,
+        copies,
+        expectedSessionKey: sessionKey(session),
+      });
+      const reason: OnboardingReason | null = applied.added.length > 0
+        ? (applied.failed.length > 0 ? 'partial' : 'added')
+        : (applied.failed.length > 0 ? 'failed' : null);
+      if (reason === 'added') {
+        const notice = teleportNotice({
+          trigger: 'session',
+          reason,
+          cluster: session.cluster,
+          added: applied.added,
+          failed: [],
+        });
+        onAdded(notice?.text ?? '');
         return;
       }
-      onAdded(`Added ${added.length} Teleport host${added.length === 1 ? '' : 's'}: ${added.join(', ')}. Your direct profiles are unchanged.`);
+      if (reason !== null) {
+        const notice = teleportNotice({
+          trigger: 'session',
+          reason,
+          cluster: session.cluster,
+          added: applied.added,
+          failed: applied.failed,
+        });
+        setFailure(notice?.text ?? null);
+        return;
+      }
+      setFailure('No new Teleport hosts were added. Every selected copy already exists.');
     } catch (err) {
-      setFailure(`Could not prepare the Teleport profile: ${describeError(err)}`);
+      if (err instanceof TeleportSessionChangedError) {
+        setFailure('The Teleport session changed before the hosts were saved. Sign in again and select Review hosts to try again.');
+      } else if (err instanceof TeleportProfileSaveError) {
+        setFailure(`Could not prepare the Teleport profile: ${err.message}`);
+      } else {
+        setFailure(describeError(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -176,7 +186,7 @@ export function TeleportHostReview({ session, nodes, onClose, onAdded }: Props) 
   return (
     <Drawer
       title="Use Teleport for saved hosts"
-      subtitle="Selai adds a Teleport copy of each selected host. The original direct profile is not changed."
+      subtitle="Selai adds a Teleport copy of each selected host. The original direct host is not changed."
       onClose={onClose}
       footer={
         <>
@@ -197,6 +207,7 @@ export function TeleportHostReview({ session, nodes, onClose, onAdded }: Props) 
         </>
       }
     >
+      <p className="hint">{EXPLANATION}</p>
       {failure && <p role="alert" className="banner" data-tone="danger">{failure}</p>}
       {rows.length === 0 ? (
         <p className="muted">No saved direct SSH hosts.</p>

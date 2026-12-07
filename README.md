@@ -611,6 +611,7 @@ are installed.
 ## Documentation
 
 - [Import format and examples](docs/import-ssh-profiles.md)
+- [Teleport hosts and automatic copies](docs/teleport.md)
 - [Security model and disclosure policy](SECURITY.md)
 - [Milestone status and test evidence](docs/release/milestones.md)
 - [Installer packaging and verification](docs/release/packaging.md)

@@ -5,10 +5,17 @@ import { LocalEnvironmentAvatar } from '../ui/LocalEnvironmentIcon';
 import { collectPages } from '../ui/collectPages';
 import { loadLocalTargets } from '../ui/localTargets';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
-import { ArchiveIcon, ChevronIcon, EditIcon, FolderIcon, ImportIcon, PlusIcon, RefreshIcon, SearchIcon } from '../ui/icons';
+import { ArchiveIcon, ChevronIcon, CloseIcon, EditIcon, FolderIcon, ImportIcon, PlusIcon, RefreshIcon, SearchIcon } from '../ui/icons';
 import { HostForm } from './HostForm';
 import { HostGroups } from './HostGroups';
 import { HostImport } from './HostImport';
+import {
+  runTeleportOnboarding,
+  teleportNotice,
+  TELEPORT_ONBOARDING_EVENT,
+  type OnboardingResult,
+  type TeleportNotice,
+} from './teleportOnboarding';
 import type { SessionStatus } from './TerminalTab';
 
 interface Props {
@@ -46,6 +53,7 @@ export function HostsSidebar({ onConnect, sessions = {}, editRequest, onManageKe
   const [editing, setEditing] = useState<HostView | 'new' | null>(null);
   const [archiving, setArchiving] = useState<HostView | null>(null);
   const [importing, setImporting] = useState(false);
+  const [teleportNote, setTeleportNote] = useState<TeleportNotice | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [local, setLocal] = useState<HostView[]>([]);
@@ -63,6 +71,18 @@ export function HostsSidebar({ onConnect, sessions = {}, editRequest, onManageKe
     return () => {
       active = false;
     };
+  }, []);
+
+  useEffect(() => {
+    function onOnboarding(event: Event) {
+      const result = (event as CustomEvent<OnboardingResult>).detail;
+      if (!result) return;
+      const next = teleportNotice(result);
+      // No notice text means no change: an old notice stays until dismissed.
+      if (next) setTeleportNote(next);
+    }
+    window.addEventListener(TELEPORT_ONBOARDING_EVENT, onOnboarding);
+    return () => window.removeEventListener(TELEPORT_ONBOARDING_EVENT, onOnboarding);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -216,6 +236,20 @@ export function HostsSidebar({ onConnect, sessions = {}, editRequest, onManageKe
         </p>
       )}
 
+      {teleportNote && (
+        <div className="banner side-teleport-notice" role="status" data-tone={teleportNote.tone}>
+          <span className="grow">{teleportNote.text}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Dismiss Teleport notice"
+            onClick={() => setTeleportNote(null)}
+          >
+            <CloseIcon size={13} />
+          </button>
+        </div>
+      )}
+
       <div className="tree">
         {showLocal && (
           <>
@@ -308,6 +342,7 @@ export function HostsSidebar({ onConnect, sessions = {}, editRequest, onManageKe
           onImported={async () => {
             window.dispatchEvent(new Event(HOSTS_CHANGED));
             await refresh();
+            void runTeleportOnboarding('import');
           }}
         />
       )}

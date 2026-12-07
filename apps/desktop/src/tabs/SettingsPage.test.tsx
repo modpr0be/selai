@@ -1,9 +1,11 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as ipc from '../ipc';
+import * as onboarding from './teleportOnboarding';
 import { SettingsPage } from './SettingsPage';
 
 beforeEach(() => {
+  localStorage.clear();
   vi.spyOn(ipc, 'preferencesGet').mockResolvedValue(preferences);
   vi.spyOn(ipc, 'appPaths').mockResolvedValue({
     vaultDirectory: '/home/test/.local/share/selai',
@@ -13,6 +15,14 @@ beforeEach(() => {
   vi.spyOn(ipc, 'teleportStatus').mockResolvedValue(teleportOff);
   vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue(sessionIdle);
   vi.spyOn(ipc, 'teleportSessionDetails').mockResolvedValue(null);
+  vi.spyOn(ipc, 'teleportProfileList').mockResolvedValue([]);
+  vi.spyOn(onboarding, 'runTeleportOnboarding').mockResolvedValue({
+    trigger: 'session',
+    reason: 'unchanged',
+    cluster: null,
+    added: [],
+    failed: [],
+  });
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -81,6 +91,38 @@ const sessionActive: ipc.TeleportSessionStatus = {
     proxy: 'teleport.example.com:443',
   },
 };
+
+function savedHost(overrides: Partial<ipc.HostView> = {}): ipc.HostView {
+  return {
+    id: 'host-1',
+    label: 'automation',
+    groupId: null,
+    proxyId: null,
+    teleportProfileId: null,
+    hostname: '100.122.81.18',
+    port: 22,
+    username: 'alice',
+    authMethod: 'auto',
+    privateKeyPath: null,
+    connectTimeoutSeconds: 15,
+    keepAliveSeconds: 30,
+    terminalType: 'xterm-256color',
+    notes: null,
+    credentialConfigured: false,
+    passwordConfigured: false,
+    updatedAtMs: 1,
+    lastConnectedAtMs: null,
+    archived: false,
+    kind: 'ssh',
+    ...overrides,
+  };
+}
+
+function dispatchOnboarding(detail: onboarding.OnboardingResult) {
+  act(() => {
+    window.dispatchEvent(new CustomEvent(onboarding.TELEPORT_ONBOARDING_EVENT, { detail }));
+  });
+}
 
 describe('SettingsPage', () => {
   it('loads and saves the AI task budget', async () => {
@@ -372,7 +414,7 @@ describe('SettingsPage', () => {
     expect(await screen.findByLabelText('Teleport proxy')).toBeVisible();
     expect(nodes).not.toHaveBeenCalled();
     expect(hosts).not.toHaveBeenCalled();
-    expect(screen.queryByText(/saved host/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/need your choice before Selai can add a Teleport copy/)).not.toBeInTheDocument();
   });
 
   it('does not show the migration banner for an expired session (AC7)', async () => {
@@ -390,10 +432,12 @@ describe('SettingsPage', () => {
     const hosts = vi.spyOn(ipc, 'hostList');
     render(<SettingsPage />);
 
-    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeEnabled();
+    const expiry = new Date('2000-01-01T00:00:00Z').toLocaleString();
+    expect(await screen.findByText(`The Teleport session expired at ${expiry}. Sign in again.`)).toBeVisible();
     expect(nodes).not.toHaveBeenCalled();
     expect(hosts).not.toHaveBeenCalled();
-    expect(screen.queryByText(/saved host/i)).not.toBeInTheDocument();
+    expect(onboarding.runTeleportOnboarding).not.toHaveBeenCalled();
+    expect(screen.queryByText(/need your choice before Selai can add a Teleport copy/)).not.toBeInTheDocument();
   });
 
   it('shows the migration banner, opens the review, and hides on Not now (AC7)', async () => {
@@ -427,16 +471,144 @@ describe('SettingsPage', () => {
       }],
       nextCursor: null,
     });
-    vi.spyOn(ipc, 'teleportProfileList').mockResolvedValue([]);
     render(<SettingsPage />);
 
-    expect(await screen.findByText(/1 saved host matches servers in teleport.example.com/)).toBeVisible();
+    expect(await screen.findByText(/1 saved host\(s\) need your choice before Selai can add a Teleport copy\./)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Review hosts' }));
     expect(await screen.findByRole('dialog')).toHaveTextContent('Use Teleport for saved hosts');
     fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
 
     fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
     await waitFor(() =>
-      expect(screen.queryByText(/saved host matches servers in teleport.example.com/)).not.toBeInTheDocument());
+      expect(screen.queryByText(/need your choice before Selai can add a Teleport copy/)).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Review hosts' })).toBeVisible();
+  });
+
+  it('runs onboarding when a Teleport session becomes active', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue(teleportInstalled);
+    vi.mocked(ipc.teleportSessionStatus).mockResolvedValue(sessionActive);
+    render(<SettingsPage />);
+
+    expect(await screen.findByText(/Signed in as/)).toBeVisible();
+    expect(onboarding.runTeleportOnboarding).toHaveBeenCalledWith('session');
+  });
+
+  it('keeps Review hosts visible when nothing is pending', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue(teleportInstalled);
+    vi.mocked(ipc.teleportSessionStatus).mockResolvedValue(sessionActive);
+    vi.spyOn(ipc, 'teleportNodeList').mockResolvedValue([]);
+    vi.spyOn(ipc, 'hostList').mockResolvedValue({ items: [], nextCursor: null });
+    render(<SettingsPage />);
+
+    expect(await screen.findByRole('button', { name: 'Review hosts' })).toBeVisible();
+    expect(screen.queryByText(/need your choice before Selai can add a Teleport copy/)).not.toBeInTheDocument();
+  });
+
+  it('counts only rows the operator can still act on', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue(teleportInstalled);
+    vi.mocked(ipc.teleportSessionStatus).mockResolvedValue(sessionActive);
+    vi.spyOn(ipc, 'teleportNodeList').mockResolvedValue([
+      { id: 'node-1', hostname: 'automation', addr: '10.1.1.66:3022', subKind: 'agent' },
+      { id: 'node-2', hostname: 'recorded', addr: '10.1.1.67:3022', subKind: 'agent' },
+      { id: 'node-3', hostname: 'copied', addr: '10.1.1.68:3022', subKind: 'agent' },
+    ]);
+    let resolveHosts: (page: ipc.Page<ipc.HostView>) => void = () => {};
+    const hostsPage = new Promise<ipc.Page<ipc.HostView>>((resolve) => {
+      resolveHosts = resolve;
+    });
+    const hosts = vi.spyOn(ipc, 'hostList').mockReturnValue(hostsPage);
+    vi.mocked(ipc.teleportProfileList).mockResolvedValue([{
+      id: 'tp-1',
+      proxy: 'teleport.example.com:443',
+      cluster: 'teleport.example.com',
+      user: 'alice',
+    }]);
+    onboarding.rememberLedger([
+      onboarding.copyIdentity(
+        'teleport.example.com',
+        { hostname: 'recorded.teleport.example.com', port: 3022 },
+        'alice',
+      ),
+    ]);
+    render(<SettingsPage />);
+
+    expect(await screen.findByText(/Signed in as/)).toBeVisible();
+    await waitFor(() => expect(hosts).toHaveBeenCalled());
+    await act(async () => {
+      resolveHosts({
+        items: [
+          savedHost({ id: 'denied', username: 'bob' }),
+          savedHost({ id: 'recorded', label: 'recorded', hostname: '100.122.81.19' }),
+          savedHost({ id: 'copied-source', label: 'copied', hostname: '100.122.81.20' }),
+          savedHost({
+            id: 'copied',
+            label: 'copied teleport',
+            teleportProfileId: 'tp-1',
+            hostname: 'copied.teleport.example.com',
+          }),
+        ],
+        nextCursor: null,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText(/need your choice before Selai can add a Teleport copy/)).not.toBeInTheDocument();
+  });
+
+  it('shows an onboarding result without the sidebar and keeps it after an unchanged run', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue(teleportInstalled);
+    vi.mocked(ipc.teleportSessionStatus).mockResolvedValue(sessionActive);
+    render(<SettingsPage />);
+    await screen.findByText(/Signed in as/);
+
+    dispatchOnboarding({
+      trigger: 'start',
+      reason: 'added',
+      cluster: 'teleport.example.com',
+      added: [
+        { label: 'automation teleport', identity: 'one' },
+        { label: 'db teleport', identity: 'two' },
+      ],
+      failed: [],
+    });
+    const success = await screen.findByText(
+      'Added 2 Teleport hosts in teleport.example.com: automation teleport, db teleport. Your direct hosts are unchanged.',
+    );
+    expect(success).toHaveAttribute('data-tone', 'success');
+
+    dispatchOnboarding({
+      trigger: 'focus',
+      reason: 'unchanged',
+      cluster: 'teleport.example.com',
+      added: [],
+      failed: [],
+    });
+    expect(success).toBeVisible();
+  });
+
+  it('marks a partial run as danger', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue(teleportInstalled);
+    vi.mocked(ipc.teleportSessionStatus).mockResolvedValue(sessionActive);
+    render(<SettingsPage />);
+    await screen.findByText(/Signed in as/);
+
+    dispatchOnboarding({
+      trigger: 'session',
+      reason: 'partial',
+      cluster: 'teleport.example.com',
+      added: [{ label: 'automation teleport', identity: 'one' }],
+      failed: [{ label: 'db', identity: 'two', error: 'STORAGE_BUSY: database is busy' }],
+    });
+    const notice = await screen.findByText(/Could not add 1: db: STORAGE_BUSY: database is busy\./);
+    expect(notice).toHaveAttribute('data-tone', 'danger');
+  });
+
+  it('explains automatic copies under the Teleport session heading', async () => {
+    vi.mocked(ipc.teleportStatus).mockResolvedValue(teleportInstalled);
+    render(<SettingsPage />);
+
+    expect(await screen.findByText(
+      /When tsh is signed in, Selai adds a Teleport copy of each saved host whose name or host name matches a Teleport server\./,
+    )).toBeVisible();
+    expect(screen.getByText(/It keeps the direct host, so you can still connect without Teleport\./)).toBeVisible();
   });
 });

@@ -1,12 +1,28 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as ipc from '../ipc';
+import * as onboarding from './teleportOnboarding';
 import { HostsSidebar } from './HostsSidebar';
+
+function dispatchOnboarding(detail: onboarding.OnboardingResult) {
+  act(() => {
+    window.dispatchEvent(new CustomEvent(onboarding.TELEPORT_ONBOARDING_EVENT, { detail }));
+  });
+}
 
 afterEach(() => vi.restoreAllMocks());
 beforeEach(() => {
   localStorage.removeItem('selai.hosts.collapsed-groups');
   vi.spyOn(ipc, 'groupList').mockResolvedValue([]);
+  vi.spyOn(ipc, 'teleportStatus').mockResolvedValue({ enabled: false } as ipc.TeleportStatus);
+  vi.spyOn(ipc, 'teleportProfileList').mockResolvedValue([]);
+  vi.spyOn(onboarding, 'runTeleportOnboarding').mockResolvedValue({
+    trigger: 'import',
+    reason: 'unchanged',
+    cluster: null,
+    added: [],
+    failed: [],
+  });
 });
 
 describe('HostsSidebar', () => {
@@ -179,5 +195,81 @@ describe('HostsSidebar', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh hosts' }));
     await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  });
+
+  it('runs Teleport onboarding after a successful import', async () => {
+    vi.spyOn(ipc, 'localHost').mockRejectedValue(new Error('unavailable'));
+    vi.spyOn(ipc, 'hostList').mockResolvedValue({ items: [], nextCursor: null });
+    vi.spyOn(ipc, 'hostSave').mockResolvedValue({ id: 'h1' } as ipc.HostView);
+    render(<HostsSidebar onConnect={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import SSH profiles' }));
+    const csv = 'type,name,login_uri,login_username,login_password,notes\nlogin,Production,ssh://prod.example.com,ops,secret,note\n';
+    const file = new File([csv], 'bitwarden.csv', { type: 'text/csv' });
+    Object.defineProperty(file, 'text', { value: async () => csv });
+    fireEvent.change(await screen.findByLabelText('Profile export or SSH config file'), {
+      target: { files: [file] },
+    });
+    expect(await screen.findByText('ops@prod.example.com')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Import 1 profile' }));
+
+    await waitFor(() => expect(onboarding.runTeleportOnboarding).toHaveBeenCalledWith('import'));
+  });
+
+  it('shows a bounded Teleport result line before the tree and dismisses it', async () => {
+    vi.spyOn(ipc, 'localHost').mockRejectedValue(new Error('unavailable'));
+    vi.spyOn(ipc, 'hostList').mockResolvedValue({ items: [], nextCursor: null });
+    render(<HostsSidebar onConnect={vi.fn()} />);
+    await screen.findByText('SSH hosts');
+
+    const added = Array.from({ length: 20 }, (_, index) => ({
+      label: `host ${index + 1}`,
+      identity: `id-${index}`,
+    }));
+    dispatchOnboarding({
+      trigger: 'start',
+      reason: 'added',
+      cluster: 'teleport.example.com',
+      added,
+      failed: [],
+    });
+
+    const text = await screen.findByText(/Added 20 Teleport hosts/);
+    expect(text).toHaveTextContent('host 1, host 2, host 3, and 17 more');
+    expect(text).not.toHaveTextContent('host 4');
+    const banner = text.closest('.side-teleport-notice');
+    expect(banner).not.toBeNull();
+    expect(banner).toHaveAttribute('data-tone', 'success');
+    const tree = document.querySelector('.tree');
+    expect(tree).not.toBeNull();
+    expect(banner!.compareDocumentPosition(tree!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss Teleport notice' }));
+    await waitFor(() => expect(screen.queryByText(/Added 20 Teleport hosts/)).not.toBeInTheDocument());
+  });
+
+  it('keeps a visible notice when a later run is unchanged', async () => {
+    vi.spyOn(ipc, 'localHost').mockRejectedValue(new Error('unavailable'));
+    vi.spyOn(ipc, 'hostList').mockResolvedValue({ items: [], nextCursor: null });
+    render(<HostsSidebar onConnect={vi.fn()} />);
+    await screen.findByText('SSH hosts');
+
+    dispatchOnboarding({
+      trigger: 'start',
+      reason: 'added',
+      cluster: 'teleport.example.com',
+      added: [{ label: 'web teleport', identity: 'id' }],
+      failed: [],
+    });
+    const notice = await screen.findByText(/Added 1 Teleport host in teleport.example.com/);
+
+    dispatchOnboarding({
+      trigger: 'focus',
+      reason: 'unchanged',
+      cluster: 'teleport.example.com',
+      added: [],
+      failed: [],
+    });
+    expect(notice).toBeVisible();
   });
 });

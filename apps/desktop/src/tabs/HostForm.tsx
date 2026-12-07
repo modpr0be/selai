@@ -317,8 +317,9 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
       if (!row) return;
       if (row.status === 'match' && row.node && row.target) {
         const target = row.target;
+        const was = `${hostname}:${form.port}`;
         setForm((previous) => ({ ...previous, hostname: target.hostname, port: String(target.port) }));
-        setTeleportPrefillHint(`Filled from Teleport server ${row.node.hostname}.`);
+        setTeleportPrefillHint(`Host and Port changed to ${target.hostname}:${target.port} from Teleport server ${row.node.hostname}. Was ${was}.`);
         setTeleportCandidates(null);
         setTeleportPrefillRow(null);
         return;
@@ -339,8 +340,9 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
       ? pickNode(teleportPrefillRow, node, teleportNodes, cluster)
       : null;
     const target = picked?.target ?? copyTarget(node, teleportNodes, cluster);
+    const was = `${form.hostname}:${form.port}`;
     setForm((previous) => ({ ...previous, hostname: target.hostname, port: String(target.port) }));
-    setTeleportPrefillHint(`Filled from Teleport server ${node.hostname}.`);
+    setTeleportPrefillHint(`Host and Port changed to ${target.hostname}:${target.port} from Teleport server ${node.hostname}. Was ${was}.`);
     setTeleportPrefillRow(picked);
   }
 
@@ -494,13 +496,28 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
           <div className="field-row">
             <label className="field">
               Host name or IP
-              <input value={form.hostname} placeholder="10.0.0.5" onChange={(e) => set('hostname')(e.target.value)} />
+              <input
+                value={form.hostname}
+                placeholder={route === 'teleport' ? 'web-1.teleport.example.com' : '10.0.0.5'}
+                aria-describedby={route === 'teleport' ? 'teleport-address-hint' : undefined}
+                onChange={(e) => set('hostname')(e.target.value)}
+              />
             </label>
             <label className="field">
               Port
-              <input inputMode="numeric" value={form.port} onChange={(e) => set('port')(e.target.value)} />
+              <input
+                inputMode="numeric"
+                value={form.port}
+                aria-describedby={route === 'teleport' ? 'teleport-address-hint' : undefined}
+                onChange={(e) => set('port')(e.target.value)}
+              />
             </label>
           </div>
+          {route === 'teleport' && (
+            <p className="hint" id="teleport-address-hint">
+              {'Use <server>.<cluster>. <server> is the Node Name from tsh ls. <cluster> is the Cluster field below. Example: web-1.teleport.example.com. Do not use the server IP. Servers that run the Teleport agent use 3022. OpenSSH servers in Teleport use the port in the Address column of tsh ls. Direct SSH usually uses 22.'}
+            </p>
+          )}
         </div>
 
         <div className="form-section">
@@ -564,7 +581,7 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
               <Field label="Teleport proxy" hint="The proxy from tsh login. Include the port.">
                 <input value={teleportDraft.proxy} placeholder="teleport.example.com:443" disabled={routeLocked || busy} onChange={(e) => setTeleportDraft({ ...teleportDraft, proxy: e.target.value })} />
               </Field>
-              <Field label="Cluster" hint="The cluster name tsh signed in to.">
+              <Field label="Cluster" hint="The cluster name from tsh status. Selai uses it only when you pick Teleport or choose a server. Editing it later does not change Host.">
                 <input value={teleportDraft.cluster} placeholder="teleport.example.com" disabled={routeLocked || busy} onChange={(e) => setTeleportDraft({ ...teleportDraft, cluster: e.target.value })} />
               </Field>
               <Field label="Teleport account" hint="For reference only. Selai uses the account signed in to tsh, and logs in to the server with the SSH username under Credentials.">

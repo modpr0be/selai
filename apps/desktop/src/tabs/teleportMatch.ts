@@ -164,7 +164,8 @@ function loginNote(username: string, logins: string[]): string | null {
     : `Teleport does not allow login ${username}.`;
 }
 
-function isAlreadyAdded(
+/** True when a saved Teleport host already covers this target and login. */
+export function isAlreadyAdded(
   host: HostView,
   target: MatchTarget,
   cluster: string,
