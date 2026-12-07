@@ -42,6 +42,7 @@ const host: ipc.HostView = {
   terminalType: 'xterm-256color',
   notes: null,
   credentialConfigured: true,
+  passwordConfigured: true,
   updatedAtMs: 1,
   lastConnectedAtMs: null,
   archived: false,

@@ -188,6 +188,7 @@ describe('App shell', () => {
       username: 'deploy',
       authMethod: 'password',
       credentialConfigured: true,
+      passwordConfigured: true,
       archived: false,
     } as ipc.HostView;
     vi.spyOn(ipc, 'hostList').mockResolvedValue({ items: [host], nextCursor: null });

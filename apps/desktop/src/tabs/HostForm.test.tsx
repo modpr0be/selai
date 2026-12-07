@@ -43,7 +43,7 @@ describe('HostForm', () => {
 
   it('reveals a saved password without resubmitting it as an edit', async () => {
     const host = { id: 'saved-host', label: 'Web', hostname: 'example.test', username: 'ops', port: 22,
-      authMethod: 'password', credentialConfigured: true } as ipc.HostView;
+      authMethod: 'password', credentialConfigured: true, passwordConfigured: true } as ipc.HostView;
     const reveal = vi.spyOn(ipc, 'hostRevealPassword').mockResolvedValue('saved-demo-password');
     const save = vi.spyOn(ipc, 'hostSave').mockResolvedValue(host);
     render(<HostForm host={host} onCancel={vi.fn()} onSaved={vi.fn()} />);
@@ -53,6 +53,19 @@ describe('HostForm', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ password: undefined })));
     expect(screen.queryByDisplayValue('saved-demo-password')).not.toBeInTheDocument();
+  });
+  it('does not offer a saved password for a key-only profile', () => {
+    const host = { id: 'key-host', label: 'Web', hostname: 'example.test', username: 'ops', port: 22,
+      authMethod: 'private_key', privateKeyPath: 'vault://key:key1', credentialConfigured: true,
+      passwordConfigured: false } as ipc.HostView;
+    const reveal = vi.spyOn(ipc, 'hostRevealPassword').mockResolvedValue('should-not-load');
+    render(<HostForm host={host} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Password' }));
+    const password = screen.getByLabelText('Password') as HTMLInputElement;
+    expect(password.placeholder).not.toContain('leave blank to keep');
+    expect(screen.queryByText(/Click the eye to reveal it/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show password' }));
+    expect(reveal).not.toHaveBeenCalled();
   });
   it('refuses to save an incomplete host without calling Rust', () => {
     const save = vi.spyOn(ipc, 'hostSave');
@@ -123,6 +136,7 @@ describe('HostForm', () => {
       terminalType: 'xterm-256color',
       notes: null,
       credentialConfigured: true,
+      passwordConfigured: true,
       updatedAtMs: 1,
       lastConnectedAtMs: null,
       archived: false,
@@ -170,6 +184,7 @@ function teleportHost(overrides: Partial<ipc.HostView> = {}): ipc.HostView {
     terminalType: 'xterm-256color',
     notes: null,
     credentialConfigured: false,
+    passwordConfigured: false,
     updatedAtMs: 1,
     lastConnectedAtMs: null,
     archived: false,

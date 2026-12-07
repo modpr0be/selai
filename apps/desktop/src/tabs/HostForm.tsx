@@ -324,7 +324,7 @@ export function HostForm({ host, onCancel, onSaved, onManageKeys, onManageProxie
     void save(false);
   }
 
-  const hasSavedPassword = form.authMethod === 'password' && Boolean(host?.credentialConfigured);
+  const hasSavedPassword = form.authMethod === 'password' && Boolean(host?.passwordConfigured);
   const savedPlaceholder = hasSavedPassword ? '•••• saved (leave blank to keep)' : '';
   const formId = 'host-form';
 
