@@ -15,6 +15,7 @@ import { applyTheme, readThemePreference, THEME_KEY, THEME_OPTIONS, useResolvedT
 import { ThemedSelect } from './ui/ThemedSelect';
 import { LocalEnvironmentIcon } from './ui/LocalEnvironmentIcon';
 import { UpdateButton, UpdateProvider, UpdateVersion } from './updates';
+import { cancelTeleportOnboarding, runTeleportOnboarding } from './tabs/teleportOnboarding';
 
 // xterm.js is large; load it only when a terminal is first needed.
 const TerminalStack = lazy(() => import('./tabs/TerminalTab').then((m) => ({ default: m.TerminalStack })));
@@ -204,6 +205,31 @@ export function Workbench() {
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [vaultPhase]);
+
+  // Teleport onboarding follows the vault: one run on unlock, and focus runs
+  // only while unlocked. Lock and unmount stop the run before its next write.
+  const previousVaultPhase = useRef(vaultPhase);
+  useEffect(() => {
+    const previous = previousVaultPhase.current;
+    previousVaultPhase.current = vaultPhase;
+    if (previous === 'unlocked' && vaultPhase !== 'unlocked') cancelTeleportOnboarding();
+  }, [vaultPhase]);
+
+  useEffect(() => {
+    if (vaultPhase !== 'unlocked') return;
+    void runTeleportOnboarding('start');
+  }, [vaultPhase]);
+
+  useEffect(() => {
+    if (vaultPhase !== 'unlocked') return;
+    const onFocus = () => {
+      void runTeleportOnboarding('focus');
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [vaultPhase]);
+
+  useEffect(() => () => cancelTeleportOnboarding(), []);
 
   useEffect(() => {
     let active = true;

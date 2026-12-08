@@ -527,6 +527,15 @@ body.resizing * {
   color: var(--danger);
 }
 
+/* Bounded Teleport result line: five lines, then the text scrolls. */
+.side-teleport-notice {
+  flex: none;
+  margin: 4px 10px 8px;
+  max-height: 7.5rem;
+  overflow: auto;
+  font-size: 12.5px;
+}
+
 .tree {
   flex: 1;
   min-height: 0;

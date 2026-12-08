@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Workbench as App } from './App';
 import * as ipc from './ipc';
+import * as onboarding from './tabs/teleportOnboarding';
 import { chooseSelectValue } from './ui/selectTestUtils';
 import { VaultWorkspacePhase } from './vaultWorkspace';
 
@@ -61,6 +62,16 @@ describe('App shell', () => {
     vi.spyOn(ipc, 'groupList').mockResolvedValue([]);
     vi.spyOn(ipc, "providerList").mockResolvedValue({ items: [], nextCursor: null });
     vi.spyOn(ipc, "providerTemplates").mockResolvedValue([]);
+    vi.spyOn(ipc, 'teleportStatus').mockResolvedValue({ enabled: false } as ipc.TeleportStatus);
+    vi.spyOn(ipc, 'teleportProfileList').mockResolvedValue([]);
+    vi.spyOn(onboarding, 'runTeleportOnboarding').mockResolvedValue({
+      trigger: 'start',
+      reason: 'unchanged',
+      cluster: null,
+      added: [],
+      failed: [],
+    });
+    vi.spyOn(onboarding, 'cancelTeleportOnboarding').mockImplementation(() => {});
   });
 
   afterEach(() => {
@@ -234,6 +245,44 @@ describe('App shell', () => {
     await waitFor(() => expect(screen.queryByRole('tab')).not.toBeInTheDocument());
     expect(screen.getByText('Ready when you are.')).toBeInTheDocument();
   });
+  it('runs Teleport onboarding on unlock and cancels on lock and unmount', async () => {
+    const run = vi.mocked(onboarding.runTeleportOnboarding);
+    const cancel = vi.mocked(onboarding.cancelTeleportOnboarding);
+    run.mockClear();
+    cancel.mockClear();
+    const { rerender, unmount } = render(
+      <VaultWorkspacePhase.Provider value="locked"><App /></VaultWorkspacePhase.Provider>,
+    );
+    expect(run).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+
+    rerender(<VaultWorkspacePhase.Provider value="unlocked"><App /></VaultWorkspacePhase.Provider>);
+    await waitFor(() => expect(run).toHaveBeenCalledWith('start'));
+
+    rerender(<VaultWorkspacePhase.Provider value="locked"><App /></VaultWorkspacePhase.Provider>);
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(cancel).toHaveBeenCalledTimes(2);
+  });
+
+  it('runs a focus onboarding only while the vault is unlocked', async () => {
+    const run = vi.mocked(onboarding.runTeleportOnboarding);
+    run.mockClear();
+    const { rerender } = render(
+      <VaultWorkspacePhase.Provider value="locked"><App /></VaultWorkspacePhase.Provider>,
+    );
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    expect(run).not.toHaveBeenCalled();
+
+    rerender(<VaultWorkspacePhase.Provider value="unlocked"><App /></VaultWorkspacePhase.Provider>);
+    await waitFor(() => expect(run).toHaveBeenCalledWith('start'));
+    run.mockClear();
+
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    expect(run).toHaveBeenCalledWith('focus');
+  });
+
   it('preserves terminal tabs across vault lock while removing forms and chat', async () => {
     const host = { id: 'h1', label: 'Production Web', hostname: 'example.test', username: 'ops', port: 22 } as ipc.HostView;
     vi.spyOn(ipc, 'hostList').mockResolvedValue({ items: [host], nextCursor: null });

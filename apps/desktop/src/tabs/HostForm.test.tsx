@@ -551,7 +551,46 @@ describe('Teleport host migration prefill', () => {
       expect(screen.getByLabelText('Host name or IP')).toHaveValue('automation.teleport.dwarapala.id'));
     expect(screen.getByLabelText('Port')).toHaveValue('3022');
     expect(screen.getByLabelText('Cluster')).toHaveValue('teleport.dwarapala.id');
-    expect(screen.getByText('Filled from Teleport server automation.')).toBeVisible();
+    expect(screen.getByText(
+      'Host and Port changed to automation.teleport.dwarapala.id:3022 from Teleport server automation. Was 100.122.81.18:22.',
+    )).toBeVisible();
+  });
+
+  it('shows one combined address hint, the Teleport placeholder, and the cluster hint', async () => {
+    enableTeleport();
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('radio', { name: /^Teleport/ }));
+    await screen.findByLabelText('Cluster');
+
+    const hostname = screen.getByLabelText('Host name or IP');
+    const port = screen.getByLabelText('Port');
+    expect(hostname).toHaveAttribute('placeholder', 'web-1.teleport.example.com');
+    expect(hostname).toHaveAttribute('aria-describedby', 'teleport-address-hint');
+    expect(port).toHaveAttribute('aria-describedby', 'teleport-address-hint');
+
+    const hints = document.querySelectorAll('#teleport-address-hint');
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toHaveTextContent(
+      'Use <server>.<cluster>. <server> is the Node Name from tsh ls.',
+    );
+    expect(hints[0]).toHaveTextContent('Servers that run the Teleport agent use 3022.');
+    expect(hints[0]).toHaveTextContent('Direct SSH usually uses 22.');
+    expect(screen.getByText(/The cluster name from tsh status\./)).toBeVisible();
+    expect(screen.getByText(/Editing it later does not change Host\./)).toBeVisible();
+  });
+
+  it('does not show the Teleport hints on the direct or proxy route', async () => {
+    enableTeleport();
+    render(<HostForm host={null} onCancel={vi.fn()} onSaved={vi.fn()} />);
+    await screen.findByRole('radio', { name: /^Direct/ });
+
+    expect(screen.getByLabelText('Host name or IP')).toHaveAttribute('placeholder', '10.0.0.5');
+    expect(screen.getByLabelText('Host name or IP')).not.toHaveAttribute('aria-describedby');
+    expect(screen.queryByText(/Use <server>\.<cluster>\./)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('radio', { name: /^Proxy/ }));
+    expect(screen.queryByText(/Use <server>\.<cluster>\./)).not.toBeInTheDocument();
+    expect(screen.queryByText(/The cluster name from tsh status\./)).not.toBeInTheDocument();
   });
 
   it('blocks a raw IP on the Teleport route when no node matches (AC8)', async () => {

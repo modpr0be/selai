@@ -78,8 +78,17 @@ function renderReview(nodes: ipc.TeleportNode[] = [node()]) {
 }
 
 beforeEach(() => {
+  localStorage.clear();
   vi.spyOn(ipc, 'hostList').mockResolvedValue({ items: [], nextCursor: null });
   vi.spyOn(ipc, 'teleportProfileList').mockResolvedValue([]);
+  vi.spyOn(ipc, 'teleportSessionStatus').mockResolvedValue({
+    enabled: true,
+    state: 'active',
+    verificationUrl: null,
+    prompt: null,
+    error: null,
+    active: session,
+  });
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -101,7 +110,7 @@ describe('TeleportHostReview', () => {
     fireEvent.click(button);
 
     await waitFor(() => expect(onAdded).toHaveBeenCalledWith(
-      'Added 1 Teleport host: automation teleport. Your direct profiles are unchanged.',
+      `Added 1 Teleport host in ${cluster}: automation teleport. Your direct hosts are unchanged.`,
     ));
     expect(profileSave).toHaveBeenCalledTimes(1);
     expect(profileSave).toHaveBeenCalledWith({
@@ -189,5 +198,68 @@ describe('TeleportHostReview', () => {
       node({ id: 'web-b', hostname: 'web' }),
     ]);
     expect(await screen.findByRole('button', { name: 'Add 0 Teleport hosts' })).toBeDisabled();
+  });
+
+  it('explains the Teleport host, address, and port, and names the match column', async () => {
+    provideHosts([host()]);
+    renderReview();
+
+    expect(await screen.findByText(/A Teleport host connects through your Teleport cluster/)).toBeVisible();
+    expect(screen.getByText(/Its name is usually <node>\.<cluster>/)).toBeVisible();
+    expect(screen.getByText(/The port is 3022 for servers that run the Teleport agent/)).toBeVisible();
+    expect(screen.getByText(/This list shows every saved direct host/)).toBeVisible();
+    expect(screen.getByText('Host label')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Add 1 Teleport host' })).toBeEnabled();
+  });
+
+  it('names a hostname match in the Matched by column', async () => {
+    provideHosts([host({ label: 'web box', hostname: `automation.${cluster}` })]);
+    renderReview();
+
+    expect(await screen.findByText('Host name')).toBeVisible();
+  });
+
+  it('shows the partial notice and keeps the drawer open when one row fails', async () => {
+    provideHosts([
+      host(),
+      host({ id: 'host-2', label: 'db', hostname: '100.122.81.19' }),
+    ]);
+    vi.spyOn(ipc, 'teleportProfileSave').mockResolvedValue(profile());
+    const save = vi.spyOn(ipc, 'hostSave')
+      .mockRejectedValueOnce({ code: 'STORAGE_BUSY', message: 'database is busy' })
+      .mockResolvedValue(host({ id: 'copy-2' }));
+    const onAdded = vi.fn();
+    renderReview([
+      node(),
+      node({ id: 'node-2', hostname: 'db', addr: '10.1.1.67:3022' }),
+    ]);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Add 2 Teleport hosts' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not add 1: automation: STORAGE_BUSY: database is busy.');
+    expect(alert).toHaveTextContent('Selai tries again when you return to the window.');
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(onAdded).not.toHaveBeenCalled();
+  });
+
+  it('shows the no-proxy instruction instead of writing', async () => {
+    provideHosts([host()]);
+    const save = vi.spyOn(ipc, 'hostSave');
+    render(
+      <TeleportHostReview
+        session={{ ...session, proxy: null }}
+        nodes={[node()]}
+        onClose={vi.fn()}
+        onAdded={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Add 1 Teleport host' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'In Settings > Teleport, select Log out, then sign in again with the proxy address.',
+    );
+    expect(save).not.toHaveBeenCalled();
   });
 });

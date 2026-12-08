@@ -7,6 +7,7 @@ import {
   teleportCheckUpdate,
   teleportInstall,
   teleportNodeList,
+  teleportProfileList,
   teleportSessionAnswer,
   teleportSessionDetails,
   teleportSessionLogin,
@@ -17,6 +18,7 @@ import {
   teleportStatus,
   type AppPaths,
   type TeleportNode,
+  type TeleportProfile,
   type TeleportPromptKind,
   type TeleportSessionStatus,
   type TeleportSettingsInput,
@@ -25,6 +27,15 @@ import {
 } from '../ipc';
 import { TeleportHostReview } from './TeleportHostReview';
 import { matchHosts } from './teleportMatch';
+import {
+  copyIdentity,
+  readLedger,
+  runTeleportOnboarding,
+  sessionKey,
+  teleportNotice,
+  TELEPORT_ONBOARDING_EVENT,
+  type OnboardingResult,
+} from './teleportOnboarding';
 import { useSshHosts } from './useSshHosts';
 
 function teleportSummary(status: TeleportStatus): string {
@@ -83,13 +94,17 @@ export function SettingsPage() {
   const [teleportDetailsBusy, setTeleportDetailsBusy] = useState(false);
   const [teleportDetailsError, setTeleportDetailsError] = useState<string | null>(null);
   const [teleportNodes, setTeleportNodes] = useState<TeleportNode[]>([]);
+  const [teleportProfiles, setTeleportProfiles] = useState<TeleportProfile[]>([]);
   const [migrationDismissed, setMigrationDismissed] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [migrationNotice, setMigrationNotice] = useState<string | null>(null);
+  const [migrationTone, setMigrationTone] = useState<'success' | 'danger'>('success');
+  const [ledgerEdition, setLedgerEdition] = useState(0);
   const teleportReady = Boolean(teleport?.enabled && teleport.binary);
   const activeTeleport = teleportSession?.active ?? null;
   const sessionLive = activeTeleport !== null && !activeTeleport.expired;
   const sessionCluster = activeTeleport?.cluster ?? null;
+  const liveSessionKey = activeTeleport ? sessionKey(activeTeleport) : null;
   const { hosts: savedHosts } = useSshHosts(sessionLive);
 
   useEffect(() => {
@@ -166,15 +181,60 @@ export function SettingsPage() {
     };
   }, [sessionLive, sessionCluster]);
 
-  // The banner count skips profiles so it needs no extra IPC call. The drawer
-  // loads profiles and stays exact.
+  useEffect(() => {
+    if (!sessionLive) {
+      setTeleportProfiles([]);
+      return;
+    }
+    let live = true;
+    teleportProfileList()
+      .then((rows) => {
+        if (live) setTeleportProfiles(rows);
+      })
+      .catch(() => {
+        // The banner count then misses profile data but the review drawer reloads it.
+        if (live) setTeleportProfiles([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [sessionLive]);
+
+  // A new tsh session may bring new servers, so the same key yields one run.
+  useEffect(() => {
+    if (!sessionLive || liveSessionKey === null) return;
+    void runTeleportOnboarding('session');
+  }, [sessionLive, liveSessionKey]);
+
+  useEffect(() => {
+    function onOnboarding(event: Event) {
+      const result = (event as CustomEvent<OnboardingResult>).detail;
+      if (!result) return;
+      setLedgerEdition((edition) => edition + 1);
+      const next = teleportNotice(result);
+      if (next) {
+        setMigrationNotice(next.text);
+        setMigrationTone(next.tone);
+      }
+    }
+    window.addEventListener(TELEPORT_ONBOARDING_EVENT, onOnboarding);
+    return () => window.removeEventListener(TELEPORT_ONBOARDING_EVENT, onOnboarding);
+  }, []);
+
+  // The banner counts only rows the operator can act on. Login-denied and
+  // copied hosts leave the count, so the auto run can bring it to zero.
   const migrationCount = useMemo(() => {
     if (!sessionLive || !activeTeleport) return 0;
+    const ledger = readLedger();
     return matchHosts(savedHosts, teleportNodes, activeTeleport.cluster, activeTeleport.logins, {
       hosts: savedHosts,
-      profiles: [],
-    }).filter((row) => row.status !== 'none' && row.status !== 'already').length;
-  }, [sessionLive, activeTeleport, savedHosts, teleportNodes]);
+      profiles: teleportProfiles,
+    }).filter((row) => {
+      if (row.status === 'ip-only' || row.status === 'ambiguous') return true;
+      if (row.status !== 'match' || !row.loginAllowed || !row.target) return false;
+      return !ledger.has(copyIdentity(activeTeleport.cluster, row.target, row.host.username));
+    }).length;
+  }, [sessionLive, activeTeleport, savedHosts, teleportNodes, teleportProfiles, ledgerEdition]);
 
   async function saveLimits() {
     setBusy(true);
@@ -391,6 +451,12 @@ export function SettingsPage() {
             {teleport.binary && (
               <div className="teleport-session">
                 <h3>Teleport session</h3>
+                <p className="muted teleport-status">
+                  A Teleport host connects through your Teleport cluster instead of straight to the server.
+                  When tsh is signed in, Selai adds a Teleport copy of each saved host whose name or host
+                  name matches a Teleport server. It keeps the direct host, so you can still connect
+                  without Teleport.
+                </p>
                 {teleportSession?.active && (
                   <>
                     <p className="muted teleport-status">
@@ -407,22 +473,22 @@ export function SettingsPage() {
                       <button type="button" className="btn" disabled={teleportSessionBusy} onClick={() => void logoutTeleport()}>
                         Log out
                       </button>
+                      <button type="button" className="btn" onClick={() => setReviewOpen(true)}>
+                        Review hosts
+                      </button>
                     </div>
                     {migrationCount > 0 && !migrationDismissed && (
                       <div className="banner" data-tone="warning" role="status">
                         <span className="grow">
-                          {`${migrationCount} saved host${migrationCount === 1 ? '' : 's'} match${migrationCount === 1 ? 'es' : ''} servers in ${teleportSession.active.cluster}. Selai can add a Teleport copy of each one. Your direct profiles stay as they are.`}
+                          {`${migrationCount} saved host(s) need your choice before Selai can add a Teleport copy.`}
                         </span>
-                        <button type="button" className="btn btn-sm" onClick={() => setReviewOpen(true)}>
-                          Review hosts
-                        </button>
                         <button type="button" className="btn btn-sm" onClick={() => setMigrationDismissed(true)}>
                           Not now
                         </button>
                       </div>
                     )}
                     {migrationNotice && (
-                      <p className="banner" role="status" data-tone="success">{migrationNotice}</p>
+                      <p className="banner" role="status" data-tone={migrationTone}>{migrationNotice}</p>
                     )}
                   </>
                 )}
